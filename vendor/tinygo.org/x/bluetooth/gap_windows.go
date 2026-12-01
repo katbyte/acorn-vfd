@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
@@ -13,8 +17,11 @@ import (
 	"github.com/saltosystems/winrt-go/windows/devices/bluetooth/advertisement"
 	"github.com/saltosystems/winrt-go/windows/devices/bluetooth/genericattributeprofile"
 	"github.com/saltosystems/winrt-go/windows/foundation"
+	"github.com/saltosystems/winrt-go/windows/foundation/collections"
 	"github.com/saltosystems/winrt-go/windows/storage/streams"
 )
+
+const defaultConnectionTimeout time.Duration = 10 * time.Second
 
 // Address contains a Bluetooth MAC address.
 type Address struct {
@@ -157,9 +164,15 @@ func (a *Adapter) Scan(callback func(*Adapter, ScanResult)) (err error) {
 		advertisement.SignatureBluetoothLEAdvertisementWatcher,
 		advertisement.SignatureBluetoothLEAdvertisementReceivedEventArgs,
 	)
+	var seen scanCache
 	handler := foundation.NewTypedEventHandler(ole.NewGUID(eventReceivedGuid), func(instance *foundation.TypedEventHandler, sender, arg unsafe.Pointer) {
 		args := (*advertisement.BluetoothLEAdvertisementReceivedEventArgs)(arg)
 		result := getScanResultFromArgs(args)
+		// WinRT reports a scan response as its own event, so fill in what a packet lacks from earlier ones.
+		// See https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.advertisement.bluetoothleadvertisementtype
+		if p, ok := result.AdvertisementPayload.(*advertisementFields); ok {
+			p.AdvertisementFields = seen.merge(result.Address, p.AdvertisementFields)
+		}
 		callback(a, result)
 	})
 	defer handler.Release()
@@ -262,12 +275,11 @@ func getScanResultFromArgs(args *advertisement.BluetoothLEAdvertisementReceivedE
 		defer serviceUuidsVector.Release()
 		size, _ := serviceUuidsVector.GetSize()
 		for i := uint32(0); i < size; i++ {
-			element, _ := serviceUuidsVector.GetAt(i)
-			// element is not a pointer, but a GUID struct. But we cannot convert
-			// unsafe.Pointer to a non-pointer type, so instead we are doing this:
-			serviceGUID := (*syscall.GUID)(unsafe.Pointer(&element))
-			uuid := GUIDToUUID(*serviceGUID)
-			serviceUUIDs = append(serviceUUIDs, uuid)
+			serviceGUID, err := guidVectorAt(serviceUuidsVector, i)
+			if err != nil {
+				continue
+			}
+			serviceUUIDs = append(serviceUUIDs, GUIDToUUID(serviceGUID))
 		}
 	}
 
@@ -282,6 +294,111 @@ func getScanResultFromArgs(args *advertisement.BluetoothLEAdvertisementReceivedE
 	}
 
 	return result
+}
+
+// scanCacheSize limits how many devices a scan keeps fields for.
+// When it is full, the device seen longest ago is dropped.
+const scanCacheSize = 256
+
+// scanCache keeps the advertisement fields each device has sent during a scan.
+type scanCache struct {
+	mu      sync.Mutex
+	tick    uint64
+	devices map[Address]*scanCacheEntry
+}
+
+type scanCacheEntry struct {
+	fields   AdvertisementFields
+	lastSeen uint64
+}
+
+// merge fills in what fields lack from the fields addr sent before, keeps the
+// result, and returns a copy of it that shares no memory with the cache.
+func (c *scanCache) merge(addr Address, fields AdvertisementFields) AdvertisementFields {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.tick++
+	e, ok := c.devices[addr]
+	if !ok {
+		if c.devices == nil {
+			c.devices = make(map[Address]*scanCacheEntry)
+		}
+		if len(c.devices) >= scanCacheSize {
+			c.dropOldest()
+		}
+		e = &scanCacheEntry{}
+		c.devices[addr] = e
+	}
+	e.fields = mergeAdvertisementFields(e.fields, fields)
+	e.lastSeen = c.tick
+	return cloneAdvertisementFields(e.fields)
+}
+
+func (c *scanCache) dropOldest() {
+	var oldest Address
+	var oldestSeen uint64
+	for addr, e := range c.devices {
+		if oldestSeen == 0 || e.lastSeen < oldestSeen {
+			oldest, oldestSeen = addr, e.lastSeen
+		}
+	}
+	delete(c.devices, oldest)
+}
+
+// mergeAdvertisementFields merges cur into last, with lists merged by key like BlueZ.
+// See https://github.com/bluez/bluez/blob/fa6ba55020dee3c3183041c854c347b4582448be/src/device.c#L2497-L2567
+func mergeAdvertisementFields(last, cur AdvertisementFields) AdvertisementFields {
+	if cur.LocalName == "" {
+		cur.LocalName = last.LocalName
+	}
+	cur.ServiceUUIDs = mergeByKey(last.ServiceUUIDs, cur.ServiceUUIDs, func(u UUID) UUID { return u })
+	cur.ManufacturerData = mergeByKey(last.ManufacturerData, cur.ManufacturerData, func(m ManufacturerDataElement) uint16 { return m.CompanyID })
+	cur.ServiceData = mergeByKey(last.ServiceData, cur.ServiceData, func(s ServiceDataElement) UUID { return s.UUID })
+	return cur
+}
+
+// mergeByKey returns a copy of last where each element of cur replaces the one with
+// the same key in place, or is appended, so the order stays stable.
+func mergeByKey[E any, K comparable](last, cur []E, key func(E) K) []E {
+	merged := slices.Clone(last)
+	for _, c := range cur {
+		if i := slices.IndexFunc(merged, func(m E) bool { return key(m) == key(c) }); i >= 0 {
+			merged[i] = c
+		} else {
+			merged = append(merged, c)
+		}
+	}
+	return merged
+}
+
+func cloneAdvertisementFields(f AdvertisementFields) AdvertisementFields {
+	f.ServiceUUIDs = slices.Clone(f.ServiceUUIDs)
+	f.ManufacturerData = slices.Clone(f.ManufacturerData)
+	for i := range f.ManufacturerData {
+		f.ManufacturerData[i].Data = slices.Clone(f.ManufacturerData[i].Data)
+	}
+	f.ServiceData = slices.Clone(f.ServiceData)
+	for i := range f.ServiceData {
+		f.ServiceData[i].Data = slices.Clone(f.ServiceData[i].Data)
+	}
+	return f
+}
+
+// IVector.GetAt has room for a pointer, but GetAt on an IVector<GUID> writes a 16 byte GUID.
+// See https://learn.microsoft.com/en-us/uwp/api/windows.foundation.collections.ivector-1.getat
+func guidVectorAt(v *collections.IVector, i uint32) (syscall.GUID, error) {
+	var guid syscall.GUID
+	hr, _, _ := syscall.SyscallN(
+		v.VTable().GetAt,
+		uintptr(unsafe.Pointer(v)),
+		uintptr(i),
+		uintptr(unsafe.Pointer(&guid)),
+	)
+	if hr != 0 {
+		return syscall.GUID{}, ole.NewError(hr)
+	}
+	return guid, nil
 }
 
 func GUIDToUUID(guid syscall.GUID) UUID {
@@ -335,11 +452,77 @@ type Device struct {
 	session                       *genericattributeprofile.GattSession
 	connectionStatusListenerToken foundation.EventRegistrationToken
 	connectionStatusListener      *foundation.TypedEventHandler
+	connParams                    *connectionParamsState
+	services                      *openServices
+	link                          *linkState
+}
+
+var errDeviceNotConnected = errors.New("bluetooth: device is not connected")
+
+// connectionParamsState keeps the open connection parameters request.
+// Windows applies the request only while the object is open:
+// https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.bluetoothledevice.requestpreferredconnectionparameters
+type connectionParamsState struct {
+	mu      sync.Mutex
+	request *bluetooth.BluetoothLEPreferredConnectionParametersRequest
+	closed  bool
+}
+
+// close closes the open request, which restores the system defaults. A request
+// after this gets an error.
+func (s *connectionParamsState) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.closed = true
+	if s.request != nil {
+		discardConnectionParamsRequest(s.request)
+		s.request = nil
+	}
+}
+
+// openServices are the services DiscoverServices returned, which Disconnect closes.
+type openServices struct {
+	mu   sync.Mutex
+	list []*genericattributeprofile.GattDeviceService
+}
+
+func (s *openServices) add(srv *genericattributeprofile.GattDeviceService) {
+	s.mu.Lock()
+	if !slices.Contains(s.list, srv) {
+		s.list = append(s.list, srv)
+	}
+	s.mu.Unlock()
+}
+
+func (s *openServices) close() {
+	s.mu.Lock()
+	list := s.list
+	s.list = nil
+	s.mu.Unlock()
+	for _, srv := range list {
+		_ = srv.Close()
+	}
+}
+
+// linkState calls the connect handler once for each change of the link.
+type linkState struct {
+	connected atomic.Bool
+	handler   func(device Device, state ConnectionState)
+}
+
+func (s *linkState) report(d Device, connected bool) {
+	if s.connected.CompareAndSwap(!connected, connected) && s.handler != nil {
+		s.handler(d, ConnectionState{Connected: connected})
+	}
 }
 
 // Connect starts a connection attempt to the given peripheral device address.
 //
 // On Linux and Windows, the IsRandom part of the address is ignored.
+//
+// Windows requests params.Priority after the connection, and ignores an error.
+// Call RequestConnectionParams to see the error.
 func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, error) {
 	var winAddr uint64
 	for i := range address.MAC {
@@ -410,8 +593,11 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 
 		Address: address,
 
-		device:  bleDevice,
-		session: newSession,
+		device:     bleDevice,
+		session:    newSession,
+		connParams: &connectionParamsState{},
+		services:   &openServices{},
+		link:       &linkState{handler: a.connectHandler},
 	}
 
 	// https://learn.microsoft.com/es-es/uwp/api/windows.devices.bluetooth.bluetoothledevice.connectionstatuschanged?view=winrt-26100
@@ -422,18 +608,20 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		"cinterface(IInspectable)", // object
 	)
 
+	up := make(chan struct{}, 1)
 	handler := foundation.NewTypedEventHandler(ole.NewGUID(connectionStatusChangedGUID), func(instance *foundation.TypedEventHandler, sender, arg unsafe.Pointer) {
 		status, err := bleDevice.GetConnectionStatus()
 		if err != nil {
 			return
 		}
-		if status == bluetooth.BluetoothConnectionStatusDisconnected {
-			device.Disconnect()
-		}
 
-		if a.connectHandler != nil {
-			a.connectHandler(device, status == bluetooth.BluetoothConnectionStatusConnected)
+		if status == bluetooth.BluetoothConnectionStatusConnected {
+			select {
+			case up <- struct{}{}:
+			default:
+			}
 		}
+		device.link.report(device, status == bluetooth.BluetoothConnectionStatusConnected)
 	})
 
 	token, err := device.device.AddConnectionStatusChanged(handler)
@@ -446,7 +634,41 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 		return device, err
 	}
 
+	// MaintainConnection only starts connecting, so wait like the other backends do.
+	// See https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.genericattributeprofile.gattsession.maintainconnection
+	timeout := defaultConnectionTimeout
+	if params.ConnectionTimeout != 0 {
+		timeout = time.Duration(int64(params.ConnectionTimeout)*625) * time.Microsecond
+	}
+	if err := waitConnected(up, device.Connected, timeout); err != nil {
+		_ = device.Disconnect()
+		return Device{}, err
+	}
+	// The link can come up before the listener is added, which misses its event.
+	device.link.report(device, true)
+
+	// WinRT has no priority at connection time. The connection stays if this
+	// fails, as on the platforms that have no priority.
+	if params.Priority != ConnectionPriorityUnspecified {
+		_ = device.RequestConnectionParams(params)
+	}
+
 	return device, nil
+}
+
+// waitConnected returns once connected reports true or up receives, or fails after timeout.
+func waitConnected(up <-chan struct{}, connected func() (bool, error), timeout time.Duration) error {
+	if ok, err := connected(); err == nil && ok {
+		return nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-up:
+		return nil
+	case <-timer.C:
+		return errors.New("timeout on Connect")
+	}
 }
 
 // Disconnect from the BLE device. This method is non-blocking and does not
@@ -459,12 +681,19 @@ func (d Device) Disconnect() error {
 	}
 
 	d.cancel()
+	d.services.close()
 
-	if err := d.session.Close(); err != nil {
-		return err
+	// Close the request while the device is still open.
+	if d.connParams != nil {
+		d.connParams.close()
 	}
 
+	err := d.session.Close()
 	_ = d.device.RemoveConnectionStatusChanged(d.connectionStatusListenerToken)
+	d.link.report(d, false)
+	if err != nil {
+		return err
+	}
 
 	if err := d.device.Close(); err != nil {
 		return err
@@ -490,14 +719,119 @@ func (d Device) Connected() (bool, error) {
 // Whether or not the device will actually honor this, depends on the device and
 // on the specific parameters.
 //
-// On Windows, this call doesn't do anything.
+// Windows uses only ConnectionParams.Priority. It ignores MinInterval,
+// MaxInterval and Timeout. It needs Windows 11 build 22000 or later.
 func (d Device) RequestConnectionParams(params ConnectionParams) error {
-	// TODO: implement this using
-	// BluetoothLEDevice.RequestPreferredConnectionParameters.
+	if params.Priority == ConnectionPriorityUnspecified {
+		return nil
+	}
+	if d.device == nil || d.connParams == nil {
+		return errDeviceNotConnected
+	}
+
+	// Disconnect waits for the lock, so the device stays open during the request.
+	d.connParams.mu.Lock()
+	defer d.connParams.mu.Unlock()
+	if d.connParams.closed {
+		return errDeviceNotConnected
+	}
+
+	preferred, err := preferredConnectionParameters(params.Priority)
+	if err != nil {
+		return err
+	}
+	defer preferred.Release()
+
+	request, err := d.device.RequestPreferredConnectionParameters(preferred)
+	if err != nil {
+		return err
+	}
+
+	// The status shows only that the system accepted the request. The agreed
+	// parameters come later, in the ConnectionParametersChanged event.
+	status, err := request.GetStatus()
+	if err != nil {
+		discardConnectionParamsRequest(request)
+		return err
+	}
+	if status != bluetooth.BluetoothLEPreferredConnectionParametersRequestStatusSuccess {
+		discardConnectionParamsRequest(request)
+		return fmt.Errorf("bluetooth: connection parameters request was not accepted: %s",
+			connectionParamsRequestStatusString(status))
+	}
+
+	// Keep the request and close the previous one. Windows applies a request
+	// only while the object is open.
+	if d.connParams.request != nil {
+		discardConnectionParamsRequest(d.connParams.request)
+	}
+	d.connParams.request = request
+
 	return nil
+}
+
+// preferredConnectionParameters returns the Windows preset for the priority.
+// The caller must release the result.
+func preferredConnectionParameters(priority ConnectionPriority) (*bluetooth.BluetoothLEPreferredConnectionParameters, error) {
+	var (
+		preferred *bluetooth.BluetoothLEPreferredConnectionParameters
+		err       error
+	)
+	switch priority {
+	case ConnectionPriorityThroughput:
+		preferred, err = bluetooth.BluetoothLEPreferredConnectionParametersGetThroughputOptimized()
+	case ConnectionPriorityBalanced:
+		preferred, err = bluetooth.BluetoothLEPreferredConnectionParametersGetBalanced()
+	case ConnectionPriorityPowerSaving:
+		preferred, err = bluetooth.BluetoothLEPreferredConnectionParametersGetPowerOptimized()
+	default:
+		return nil, fmt.Errorf("bluetooth: unknown connection priority %d", priority)
+	}
+	if isClassNotRegistered(err) {
+		// Windows 10 does not have the activation factory for these presets.
+		return nil, fmt.Errorf("bluetooth: connection priorities need Windows 11 build 22000 or later: %w", err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return preferred, nil
+}
+
+// isClassNotRegistered reports whether err is REGDB_E_CLASSNOTREG (0x80040154).
+// https://learn.microsoft.com/en-us/windows/win32/com/com-error-codes-1
+func isClassNotRegistered(err error) bool {
+	var oleErr *ole.OleError
+	return errors.As(err, &oleErr) && uint32(oleErr.Code()) == 0x80040154
+}
+
+// discardConnectionParamsRequest closes a request that the device does not keep.
+func discardConnectionParamsRequest(request *bluetooth.BluetoothLEPreferredConnectionParametersRequest) {
+	_ = request.Close()
+	request.Release()
+}
+
+func connectionParamsRequestStatusString(status bluetooth.BluetoothLEPreferredConnectionParametersRequestStatus) string {
+	switch status {
+	case bluetooth.BluetoothLEPreferredConnectionParametersRequestStatusSuccess:
+		return "success"
+	case bluetooth.BluetoothLEPreferredConnectionParametersRequestStatusDeviceNotAvailable:
+		return "device not available"
+	case bluetooth.BluetoothLEPreferredConnectionParametersRequestStatusAccessDenied:
+		return "access denied"
+	case bluetooth.BluetoothLEPreferredConnectionParametersRequestStatusUnspecified:
+		return "unspecified"
+	default:
+		return fmt.Sprintf("BluetoothLEPreferredConnectionParametersRequestStatus(%d)", status)
+	}
 }
 
 // SetRandomAddress sets the random address to be used for advertising.
 func (a *Adapter) SetRandomAddress(mac MAC) error {
 	return errors.ErrUnsupported
+}
+
+// SetTxPower sets the radio transmit power for advertising, in dBm.
+// Windows does not give this control, so it is not supported.
+func (a *Advertisement) SetTxPower(dbm int8) error {
+	return errNotSupported
 }

@@ -2,11 +2,11 @@
 
 [![Go Bluetooth](./images/gobluetooth.png)](https://tinygo.org/bluetooth)
 
-[![PkgGoDev](https://pkg.go.dev/badge/pkg.go.dev/tinygo.org/x/bluetooth)](https://pkg.go.dev/tinygo.org/x/bluetooth) [![Linux](https://github.com/tinygo-org/bluetooth/actions/workflows/linux.yml/badge.svg?branch=dev)](https://github.com/tinygo-org/bluetooth/actions/workflows/linux.yml) [![macOS](https://github.com/tinygo-org/bluetooth/actions/workflows/macos.yml/badge.svg?branch=dev)](https://github.com/tinygo-org/bluetooth/actions/workflows/macos.yml) [![Windows](https://github.com/tinygo-org/bluetooth/actions/workflows/windows.yml/badge.svg?branch=dev)](https://github.com/tinygo-org/bluetooth/actions/workflows/windows.yml)
+[![PkgGoDev](https://pkg.go.dev/badge/pkg.go.dev/tinygo.org/x/bluetooth)](https://pkg.go.dev/tinygo.org/x/bluetooth) [![Linux](https://github.com/tinygo-org/bluetooth/actions/workflows/linux.yml/badge.svg?branch=dev)](https://github.com/tinygo-org/bluetooth/actions/workflows/linux.yml) [![macOS](https://github.com/tinygo-org/bluetooth/actions/workflows/macos.yml/badge.svg?branch=dev)](https://github.com/tinygo-org/bluetooth/actions/workflows/macos.yml) [![Windows](https://github.com/tinygo-org/bluetooth/actions/workflows/windows.yml/badge.svg?branch=dev)](https://github.com/tinygo-org/bluetooth/actions/workflows/windows.yml) [![TinyGo](https://github.com/tinygo-org/bluetooth/actions/workflows/tinygo.yml/badge.svg?branch=dev)](https://github.com/tinygo-org/bluetooth/actions/workflows/tinygo.yml) [![WebAssembly](https://github.com/tinygo-org/bluetooth/actions/workflows/webassembly.yml/badge.svg?branch=dev)](https://github.com/tinygo-org/bluetooth/actions/workflows/webassembly.yml)
 
 Go Bluetooth is a cross-platform package for using [Bluetooth Low Energy](https://en.wikipedia.org/wiki/Bluetooth_Low_Energy) hardware from the Go programming language. 
 
-It works on typical operating systems such as [Linux](#linux), [macOS](#macos), and [Windows](#windows). 
+It works on typical operating systems such as [Linux](#linux), [macOS](#macos), and [Windows](#windows). It also works in the browser with [WASM](#wasm). 
 
 By using [TinyGo](https://tinygo.org/), it can also be used running "bare metal" on microcontrollers produced by [Nordic Semiconductor](https://www.nordicsemi.com/), on the [Espressif](https://www.espressif.com/) ESP32-C3 and ESP32-S3 with their onboard radio, or on boards that have a Bluetooth co-processor that uses the [Bluetooth Host Controller Interface (HCI)](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-54/out/en/host-controller-interface/host-controller-interface-functional-specification.html).
 
@@ -72,13 +72,16 @@ func main() {
 	must("enable BLE stack", adapter.Enable())
 
 	ctx, cancel := context.WithCancel(context.Background())
-	adapter.SetConnectHandler(func(device bluetooth.Device, connected bool) {
-		if connected {
+	adapter.SetConnectionStateHandler(func(device bluetooth.Device, state bluetooth.ConnectionState) {
+		if state.Connected {
 			println("device connected:", device.Address.String())
 			return
 		}
 
 		println("device disconnected:", device.Address.String())
+		if state.Err != nil {
+			println("reason:", state.Err.Error())
+		}
 		cancel()
 	})
 
@@ -107,17 +110,17 @@ func must(action string, err error) {
 
 ## Current support
 
-|                                  | Linux              | macOS              | Windows            | Nordic Semi        | ESP32 (NINA-FW)    | CYW43439 (RP2040-W) | ESP32-C3/S3 (espradio) |
-| -------------------------------- | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ | ------------------- | ---------------------- |
-| API used                         | BlueZ              | CoreBluetooth      | WinRT              | SoftDevice         | HCI         	    | HCI                 | HCI                    |
-| Scanning                         | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Connect to peripheral            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Write peripheral characteristics | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Receive notifications            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Advertisement                    | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Local services                   | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Local characteristics            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
-| Send notifications               | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+|                                  | Linux              | macOS              | Windows            | WASM               | Nordic Semi        | ESP32 (NINA-FW)    | CYW43439 (RP2040-W) | ESP32-C3/S3 (espradio) |
+| -------------------------------- | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ | ------------------ | ------------------- | ---------------------- |
+| API used                         | BlueZ              | CoreBluetooth      | WinRT              | WebBluetooth       | SoftDevice         | HCI         	    | HCI                 | HCI                    |
+| Scanning                         | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+| Connect to peripheral            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+| Write peripheral characteristics | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+| Receive notifications            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+| Advertisement                    | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+| Local services                   | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+| Local characteristics            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
+| Send notifications               | :heavy_check_mark: | :x:                | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark:     |
 
 ## Linux
 
@@ -191,6 +194,31 @@ After you have followed the installation, you should be able to compile/run the 
 	cd bluetooth
 	go run .\examples\scanner
 
+## WASM
+
+Go Bluetooth support for the browser uses the [Web Bluetooth API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Bluetooth_API). Chrome and Edge support this API. See the [browser compatibility table](https://developer.mozilla.org/en-US/docs/Web/API/Web_Bluetooth_API#browser_compatibility).
+
+WASM can only act as a BLE Central. The Web Bluetooth API has no peripheral role.
+
+The API has some other limits that come from the browser:
+
+* `Scan` opens the device picker of the browser instead of a continuous scan. The callback runs one time, for the device that the user selects.
+* `Address` holds an opaque device ID instead of a MAC address.
+* You must put every service that you want to use in `Adapter.RequestedServices` before you call `Scan`.
+* The browser handles the security prompt, so the user must select the device.
+
+### Installation
+
+You can compile with [TinyGo](https://tinygo.org/getting-started/install/) or with the standard Go compiler.
+
+You can obtain the Go Bluetooth package using Git:
+
+	git clone https://github.com/tinygo-org/bluetooth.git
+
+### Compiling
+
+The "webbluetooth" example shows how to build and serve a page. See [examples/webbluetooth/README.md](./examples/webbluetooth/README.md) for the steps.
+
 ## Nordic Semiconductor
 
 Go Bluetooth has bare metal support for several chips from [Nordic Semiconductor](https://www.nordicsemi.com/) that include a built-in Bluetooth Low Energy radio.
@@ -254,7 +282,7 @@ You will need to install OpenOCD (http://openocd.org/) to flash the board.
 First, flash the SoftDevice firmware by copying the .hex file to the device. For example (on Linux):
 
 	cd bluetooth
-    cp ./s110_nrf51_8.0.0/s110_nrf51_8.0.0_softdevice.hex /media/yourusername/MICROBIT/
+    cp ./softdevice/s110_nrf51_8.0.0/s110_nrf51_8.0.0_softdevice.hex /media/yourusername/MICROBIT/
 
 Once you have copied the SoftDevice firmware to the BBC micro:bit, you can then flash your TinyGo program:
 
@@ -271,7 +299,7 @@ You can use the BBC micro:bit v2 either as a peripheral only using the S113 Soft
 To use S113, flash the SoftDevice firmware by copying the .hex file to the device. For example (on Linux):
 
 	cd bluetooth
-	cp ./s113_nrf52_7.0.1/s113_nrf52_7.0.1_softdevice.hex /media/yourusername/MICROBIT/
+	cp ./softdevice/s113_nrf52_7.0.1/s113_nrf52_7.0.1_softdevice.hex /media/yourusername/MICROBIT/
 
 Note that you should only have to do this one time. Do not reset the power on the board until you complete the next step.
 
@@ -282,7 +310,7 @@ Now that you have copied the SoftDevice firmware to the BBC micro:bit v2, you ca
 To use S140 with central and peripheral support, flash the SoftDevice firmware by copying the .hex file to the device. For example (on Linux):
 
 	cd bluetooth
-	cp ./s140_nrf52_7.3.0/s140_nrf52_7.3.0_softdevice.hex /media/yourusername/MICROBIT/
+	cp ./softdevice/s140_nrf52_7.3.0/s140_nrf52_7.3.0_softdevice.hex /media/yourusername/MICROBIT/
 
 Note that you should only have to do this one time. Do not reset the power on the board until you complete the next step.
 
@@ -302,7 +330,7 @@ The following Nordic Semiconductor chips are currently supported:
 
 To use a board that uses one of the above supported chips from Nordic Semiconductor, other then those already listed, you will probably need to install the SoftDevice firmware on the board yourself in order to use it with TinyGo and the Go Bluetooth package.
 
-Flashing the SoftDevice can sometimes be tricky. If you have [nrfjprog](https://www.nordicsemi.com/Software-and-Tools/Development-Tools/nRF-Command-Line-Tools) installed, you can erase the flash and flash the new BLE firmware using the following commands. Replace the path to the hex file with the correct SoftDevice, for example `s132_nrf52_6.1.1/s132_nrf52_6.1.1_softdevice.hex` for S132 version 6.
+Flashing the SoftDevice can sometimes be tricky. If you have [nrfjprog](https://www.nordicsemi.com/Software-and-Tools/Development-Tools/nRF-Command-Line-Tools) installed, you can erase the flash and flash the new BLE firmware using the following commands. Replace the path to the hex file with the correct SoftDevice, for example `softdevice/s132_nrf52_6.1.1/s132_nrf52_6.1.1_softdevice.hex` for S132 version 6.
 
     nrfjprog -f nrf52 --eraseall
     nrfjprog -f nrf52 --program path/to/softdevice.hex
@@ -335,13 +363,15 @@ For example, this command can be used to compile and flash an Arduino Nano RP204
 
 If you want more information about the `nina-fw` firmware, or want to add support for other ESP32-equipped boards, please see https://github.com/arduino/nina-fw
 
-## ESP32-C3 and ESP32-S3 (espradio)
+## ESP32, ESP32-C3 and ESP32-S3 (espradio)
 
-Go Bluetooth has bare metal support for the onboard Bluetooth Low Energy radio in the Espressif ESP32-C3 and ESP32-S3 chips. It uses the [espradio](https://github.com/tinygo-org/espradio) package, which speaks to the radio through the Virtual HCI (VHCI) interface.
+Go Bluetooth has bare metal support for the onboard Bluetooth Low Energy radio in the Espressif ESP32, ESP32-C3 and ESP32-S3 chips. It uses the [espradio](https://github.com/tinygo-org/espradio) package, which speaks to the radio through the Virtual HCI (VHCI) interface.
 
 This support requires compiling your programs using [TinyGo](https://tinygo.org/) version 0.42 or later. TinyGo sets the `espradio` build tag for the ESP32 targets, so you do not have to give the tag yourself.
 
-The original ESP32 has no Bluetooth Low Energy support in espradio. For those boards, see the [ESP32 (NINA)](#esp32-nina) section.
+On the original ESP32 only Bluetooth Low Energy is supported. The chip also has Bluetooth Classic (BR/EDR), which espradio does not use. The Bluetooth controller needs 64 KB of RAM at a fixed address on this chip, so a program that calls `Enable()` has a smaller heap than a program that does not.
+
+Some boards carry a second ESP32 as a co-processor instead. For those boards, see the [ESP32 (NINA)](#esp32-nina) section.
 
 Currently supported boards include:
 
@@ -349,7 +379,8 @@ Currently supported boards include:
 * [Seeed Studio XIAO ESP32-S3](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/)
 * [M5Stamp C3](https://docs.m5stack.com/en/core/stamp_c3)
 * [M5Stamp S3](https://docs.m5stack.com/en/core/M5Stamp%20S3)
-* Other ESP32-C3 and ESP32-S3 boards with a TinyGo target, such as `esp32c3-supermini`, `esp32s3-supermini`, `qtpy-esp32c3`, and `esp32c3-generic`
+* [M5Stack](https://docs.m5stack.com/en/core/basic)
+* Other ESP32, ESP32-C3 and ESP32-S3 boards with a TinyGo target, such as `esp32-coreboard-v2`, `esp32-mini32`, `esp32c3-supermini`, `esp32s3-supermini`, `qtpy-esp32c3`, and `esp32c3-generic`
 
 After you have installed TinyGo and the Go Bluetooth package, you should be able to compile/run code for your device.
 

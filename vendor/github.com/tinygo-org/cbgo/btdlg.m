@@ -316,6 +316,39 @@ didModifyServices:(NSArray<CBService *> *)invSvcs
     free(oa.objs);
 }
 
+/**
+ * Called when an L2CAP channel has been opened.
+ */
+- (void)
+    peripheral:(CBPeripheral *)prph
+didOpenL2CAPChannel:(CBL2CAPChannel *)channel
+         error:(NSError *)nserr
+{
+    if (channel != nil) {
+        [channel retain];
+        cb_l2cap_schedule_streams(channel);
+    }
+    struct bt_error err = nserror_to_bt_error(nserr);
+    BTPeripheralDidOpenL2CAPChannel(prph, channel, &err);
+}
+
+
+/**
+ * Called when one of an L2CAP channel's streams reports an event.
+ */
+- (void)
+    stream:(NSStream *)stream
+handleEvent:(NSStreamEvent)event
+{
+    void *channel = cb_l2cap_channel_for_stream(stream);
+    if (channel == NULL) {
+        return;
+    }
+
+    int input = [stream isKindOfClass:[NSInputStream class]] ? 1 : 0;
+    BTL2CAPChannelEvent(channel, (int)event, input);
+}
+
 
 /**
  * Called whenever the peripheral manager's state is updated.
@@ -439,6 +472,46 @@ didReceiveWriteRequests:(NSArray *)reqs
 
     BTPeripheralManagerDidReceiveWriteRequests(pmgr, &oa);
     free(oa.objs);
+}
+
+/**
+ * Called when an L2CAP channel has been published.
+ */
+- (void)
+peripheralManager:(CBPeripheralManager *)pmgr
+didPublishL2CAPChannel:(CBL2CAPPSM)psm
+             error:(NSError *)nserr
+{
+    struct bt_error err = nserror_to_bt_error(nserr);
+    BTPeripheralManagerDidPublishL2CAPChannel(pmgr, psm, &err);
+}
+
+/**
+ * Called when an L2CAP channel has been unpublished.
+ */
+- (void)
+peripheralManager:(CBPeripheralManager *)pmgr
+didUnpublishL2CAPChannel:(CBL2CAPPSM)psm
+               error:(NSError *)nserr
+{
+    struct bt_error err = nserror_to_bt_error(nserr);
+    BTPeripheralManagerDidUnpublishL2CAPChannel(pmgr, psm, &err);
+}
+
+/**
+ * Called when a remote device opens an L2CAP channel to this peripheral.
+ */
+- (void)
+peripheralManager:(CBPeripheralManager *)pmgr
+didOpenL2CAPChannel:(CBL2CAPChannel *)channel
+          error:(NSError *)nserr
+{
+    if (channel != nil) {
+        [channel retain];
+        cb_l2cap_schedule_streams(channel);
+    }
+    struct bt_error err = nserror_to_bt_error(nserr);
+    BTPeripheralManagerDidOpenL2CAPChannel(pmgr, channel, &err);
 }
 
 @end

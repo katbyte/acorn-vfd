@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/ethernet"
@@ -14,12 +15,17 @@ import (
 )
 
 type StackPorts struct {
-	connID     uint64
+	connID     atomic.Uint32
 	handlers   handlers
 	dstPortOff uint16
 	protocol   uint16
 	// rstQueue stores pending RST responses for TCP SYNs to unregistered ports.
 	rstQueue tcp.RSTQueue
+}
+
+// NextFreePort returns the next free port in range [start,start+numToCheck*increment). 0 returned if none found.
+func (ps *StackPorts) NextFreePort(start, increment, numToCheck uint16) uint16 {
+	return ps.handlers.nextFreePort(start, increment, numToCheck)
 }
 
 func (ps *StackPorts) ResetUDP(maxNodes uint16) error {
@@ -35,12 +41,13 @@ func (ps *StackPorts) Reset(protocol uint64, dstPortOffset, maxNodes uint16) err
 		return lneto.ErrInvalidConfig
 	}
 	ps.handlers.reset("StackPorts(proto="+strconv.Itoa(int(protocol))+")", int(maxNodes))
+	connID := ps.connID.Load()
 	*ps = StackPorts{
-		connID:     ps.connID + 1,
 		handlers:   ps.handlers,
 		dstPortOff: dstPortOffset,
 		protocol:   uint16(protocol),
 	}
+	ps.connID.Store(connID + 1)
 	return nil
 }
 
@@ -48,7 +55,7 @@ func (ps *StackPorts) LocalPort() uint16 { return 0 }
 
 func (ps *StackPorts) Protocol() uint64 { return uint64(ps.protocol) }
 
-func (ps *StackPorts) ConnectionID() *uint64 { return &ps.connID }
+func (ps *StackPorts) ConnectionID() *atomic.Uint32 { return &ps.connID }
 
 func (ps *StackPorts) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (n int, err error) {
 	if int(ps.dstPortOff)+offsetToFrame+2 > len(carrierData) {
@@ -103,6 +110,11 @@ type StackPortsMACFiltered struct {
 	sp StackPorts
 }
 
+// NextFreePort returns the next free port in range [start,start+numToCheck*increment). 0 returned if none found.
+func (mfsp *StackPortsMACFiltered) NextFreePort(start, increment, numToCheck uint16) uint16 {
+	return mfsp.sp.NextFreePort(start, increment, numToCheck)
+}
+
 func (mfsp *StackPortsMACFiltered) RegisterMACFiltered(h lneto.StackNode, macAddr []byte) error {
 	// TODO(soypat): We can likely constrain memory and the slice lifetime if StackPortsMACFiltered owns it
 	// or better yet, if the handlers node slice owns the memory. We need to think carefully of who has write access (the ARP and NDP handlers)
@@ -136,7 +148,7 @@ func (ps *StackPortsMACFiltered) LocalPort() uint16 { return 0 }
 
 func (ps *StackPortsMACFiltered) Protocol() uint64 { return uint64(ps.sp.protocol) }
 
-func (ps *StackPortsMACFiltered) ConnectionID() *uint64 { return &ps.sp.connID }
+func (ps *StackPortsMACFiltered) ConnectionID() *atomic.Uint32 { return &ps.sp.connID }
 
 func (ps *StackPortsMACFiltered) Demux(b []byte, offset int) (err error) {
 	// No MAC Filtering on ingress. TODO?

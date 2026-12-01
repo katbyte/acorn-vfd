@@ -2,6 +2,7 @@ package icmpv4
 
 import (
 	"slices"
+	"sync/atomic"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/internal"
@@ -16,7 +17,7 @@ const (
 )
 
 type Client struct {
-	connid uint64
+	connid atomic.Uint32
 	magic  uint32
 	_seq   uint16
 	id     uint16
@@ -56,7 +57,7 @@ func (client *Client) Configure(cfg ClientConfig) error {
 	if cfg.HashSeed == 0 || len(cfg.ResponseQueueBuffer) < 16 || cfg.ResponseQueueLimit <= 0 {
 		return lneto.ErrInvalidConfig
 	}
-	client.connid++
+	client.connid.Add(1)
 	internal.SliceReuse(&client.outgoingEcho, cfg.ResponseQueueLimit)
 	internal.SliceReuse(&client.incomingEcho, cfg.ResponseQueueLimit)
 	client.responseRing = internal.Ring{Buf: cfg.ResponseQueueBuffer}
@@ -69,11 +70,11 @@ func (client *Client) Protocol() uint64 { return uint64(lneto.IPProtoICMP) }
 
 func (client *Client) LocalPort() uint16 { return 0 }
 
-func (client *Client) ConnectionID() *uint64 { return &client.connid }
+func (client *Client) ConnectionID() *atomic.Uint32 { return &client.connid }
 
 func (client *Client) Abort() {
 	client.Reset()
-	client.connid++
+	client.connid.Add(1)
 }
 
 func (client *Client) Reset() {
@@ -163,10 +164,16 @@ func (client *Client) Encapsulate(carrierData []byte, ipOffset, frameOffset int)
 		// Priority: send echo reply.1
 		inc := client.incomingEcho[0]
 		efrm := FrameEcho{Frame: ifrm}
+		dataLen := int(inc.length)
+		if dataLen > len(efrm.Data()) {
+			// Echo request larger than egress buffer (MTU): reply cannot be sent, drop it.
+			client.responseRing.ReadDiscard(dataLen)
+			client.incomingEcho = slices.Delete(client.incomingEcho, 0, 1)
+			return 0, lneto.ErrShortBuffer
+		}
 		efrm.SetType(TypeEchoReply)
 		efrm.SetIdentifier(inc.id)
 		efrm.SetSequenceNumber(inc.seq)
-		dataLen := int(inc.length)
 		_, rerr := client.responseRing.Read(efrm.Data()[:dataLen])
 		if rerr != nil {
 			return 0, rerr
@@ -188,14 +195,19 @@ func (client *Client) Encapsulate(carrierData []byte, ipOffset, frameOffset int)
 		}
 		out := &client.outgoingEcho[idx]
 		efrm := FrameEcho{Frame: ifrm}
+		data := efrm.Data()
+		size := int(out.size)
+		if size > len(data) {
+			// Echo request larger than egress buffer (MTU): cannot be sent, drop it.
+			client.outgoingEcho = slices.Delete(client.outgoingEcho, idx, idx+1)
+			return 0, lneto.ErrShortBuffer
+		}
 		efrm.SetType(TypeEcho)
 		efrm.SetIdentifier(client.id)
 		efrm.SetSequenceNumber(client.seq())
 		pattern := out.pattern
-		data := efrm.Data()
-		size := int(out.size)
 		written := 0
-		for written+len(pattern) <= size && written+len(pattern) <= len(data) {
+		for written+len(pattern) <= size {
 			copy(data[written:], pattern)
 			written += len(pattern)
 		}

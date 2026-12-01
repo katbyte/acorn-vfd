@@ -153,7 +153,7 @@ func (a *Adapter) Connect(address Address, params ConnectionParams) (Device, err
 			d.delegate = &peripheralDelegate{d: d}
 			p.SetDelegate(d.delegate)
 
-			a.connectHandler(d, true)
+			a.connectHandler(d, ConnectionState{Connected: true})
 
 			return d, nil
 
@@ -188,10 +188,9 @@ func (d Device) Connected() (bool, error) {
 // Whether or not the device will actually honor this, depends on the device and
 // on the specific parameters.
 //
-// This call has not yet been implemented on macOS.
+// On macOS, this call does nothing. CoreBluetooth has no API for a central to
+// change the connection parameters.
 func (d Device) RequestConnectionParams(params ConnectionParams) error {
-	// TODO: implement this using setDesiredConnectionLatency, see:
-	// https://developer.apple.com/documentation/corebluetooth/cbperipheralmanager/1393277-setdesiredconnectionlatency
 	return nil
 }
 
@@ -226,12 +225,12 @@ func (pd *peripheralDelegate) DidUpdateValueForCharacteristic(prph cbgo.Peripher
 		for _, char := range svc.characteristics {
 
 			if char.characteristic == chr && uuid == char.UUID() { // compare pointers
-				if err == nil && char.callback != nil {
-					char.callback(chr.Value())
-				}
-
+				// Reads and notifications both arrive here, so a pending read takes the update.
+				// https://developer.apple.com/documentation/corebluetooth/cbperipheraldelegate/peripheral(_:didupdatevaluefor:error:)-1xyna
 				if char.readChan != nil {
 					char.readChan <- err
+				} else if err == nil && char.callback != nil {
+					char.callback(chr.Value())
 				}
 			}
 
