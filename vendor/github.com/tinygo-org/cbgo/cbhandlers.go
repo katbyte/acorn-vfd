@@ -371,7 +371,7 @@ func BTPeripheralManagerCentralDidUnsubscribe(pmgr unsafe.Pointer, cent unsafe.P
 
 //export BTPeripheralManagerIsReadyToUpdateSubscribers
 func BTPeripheralManagerIsReadyToUpdateSubscribers(pmgr unsafe.Pointer) {
-	btlog.Debugf("PeripheralManagerIsReadyToUpdateSubscribers: pmgr=%v")
+	btlog.Debugf("PeripheralManagerIsReadyToUpdateSubscribers: pmgr=%v", pmgr)
 
 	dlg := findPeripheralManagerDlg(pmgr)
 	if dlg != nil {
@@ -402,5 +402,63 @@ func BTPeripheralManagerDidReceiveWriteRequests(pmgr unsafe.Pointer, oa *C.struc
 	dlg := findPeripheralManagerDlg(pmgr)
 	if dlg != nil {
 		dlg.DidReceiveWriteRequests(PeripheralManager{pmgr}, reqs)
+	}
+}
+
+//export BTPeripheralDidOpenL2CAPChannel
+func BTPeripheralDidOpenL2CAPChannel(prph unsafe.Pointer, channel unsafe.Pointer, err *C.struct_bt_error) {
+	nserr := btErrorToNSError(err)
+
+	btlog.Debugf("PeripheralDidOpenL2CAPChannel: prph=%v channel=%v err=%v", prph, channel, nserr)
+
+	dlg := findPeripheralDlg(prph)
+	if dlg != nil {
+		dlg.DidOpenL2CAPChannel(Peripheral{prph}, L2CAPChannel{channel}, nserr)
+	}
+}
+
+//export BTPeripheralManagerDidPublishL2CAPChannel
+func BTPeripheralManagerDidPublishL2CAPChannel(pmgr unsafe.Pointer, psm C.uint16_t, err *C.struct_bt_error) {
+	nserr := btErrorToNSError(err)
+
+	btlog.Debugf("PeripheralManagerDidPublishL2CAPChannel: pmgr=%v psm=%v err=%v", pmgr, psm, nserr)
+
+	dlg := findPeripheralManagerDlg(pmgr)
+	if dlg != nil {
+		dlg.DidPublishL2CAPChannel(PeripheralManager{pmgr}, uint16(psm), nserr)
+	}
+}
+
+//export BTPeripheralManagerDidUnpublishL2CAPChannel
+func BTPeripheralManagerDidUnpublishL2CAPChannel(pmgr unsafe.Pointer, psm C.uint16_t, err *C.struct_bt_error) {
+	nserr := btErrorToNSError(err)
+
+	btlog.Debugf("PeripheralManagerDidUnpublishL2CAPChannel: pmgr=%v psm=%v err=%v", pmgr, psm, nserr)
+
+	dlg := findPeripheralManagerDlg(pmgr)
+	if dlg != nil {
+		dlg.DidUnpublishL2CAPChannel(PeripheralManager{pmgr}, uint16(psm), nserr)
+	}
+}
+
+//export BTL2CAPChannelEvent
+func BTL2CAPChannelEvent(channel unsafe.Pointer, event C.int, input C.int) {
+	btlog.Debugf("L2CAPChannelEvent: channel=%v event=%v input=%v", channel, event, input)
+
+	fn := findL2CAPHandler(channel)
+	if fn != nil {
+		fn(StreamEvent(event), input != 0)
+	}
+}
+
+//export BTPeripheralManagerDidOpenL2CAPChannel
+func BTPeripheralManagerDidOpenL2CAPChannel(pmgr unsafe.Pointer, channel unsafe.Pointer, err *C.struct_bt_error) {
+	nserr := btErrorToNSError(err)
+
+	btlog.Debugf("PeripheralManagerDidOpenL2CAPChannel: pmgr=%v channel=%v err=%v", pmgr, channel, nserr)
+
+	dlg := findPeripheralManagerDlg(pmgr)
+	if dlg != nil {
+		dlg.DidOpenL2CAPChannel(PeripheralManager{pmgr}, L2CAPChannel{channel}, nserr)
 	}
 }

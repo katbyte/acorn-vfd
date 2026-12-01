@@ -102,8 +102,9 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 	isDial := raddr.IsValid() && !raddr.Addr().IsUnspecified()
 	if laddr.Port() == 0 {
 		// Auto-assign an ephemeral port for both outbound dials and for listeners
-		// that did not request a fixed port.
-		laddr = netip.AddrPortFrom(laddr.Addr(), uint16(49152+s.blk.async.Prand32()%16384))
+		// that did not request a fixed port. Sequential, not random: see
+		// [StackAsync.ephemeralPort] for why random selection breaks dial churn.
+		laddr = netip.AddrPortFrom(laddr.Addr(), s.blk.async.ephemeralPort())
 	}
 	if laddr.Addr().IsUnspecified() {
 		// Fill in the stack's configured address for the requested family.
@@ -153,6 +154,7 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 			TxQueueSize: s.plcfg.QueueSize,
 			RxQueueSize: s.plcfg.QueueSize,
 			RWBackoff:   s.plcfg.NewBackoff(),
+			MTU:         uint16(s.blk.async.MTU()),
 		})
 		if err != nil {
 			return nil, err
@@ -175,45 +177,35 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 		if isDial {
 			var conn tcp.Conn
 			// DIAL TCP: active connection a.k.a TCP Client branch.
-			err = conn.Configure(tcp.ConnConfig{
+			conncfg := tcp.ConnConfig{
 				// TODO(pato): Eventually add UDP configuration. we use TCP for now for simplicity's sake.
 				TxBuf:             make([]byte, s.plcfg.TxBufSize),
 				RxBuf:             make([]byte, s.plcfg.RxBufSize),
 				TxPacketQueueSize: s.plcfg.QueueSize,
 				RWBackoff:         s.plcfg.NewBackoff(),
-			})
+			}
+			if s.plcfg.NewPolicy != nil {
+				// A dialed connection needs loss recovery as much as a pooled
+				// one. See [TCPPoolConfig.NewPolicy].
+				conncfg.Policy = s.plcfg.NewPolicy()
+			}
+			err = conn.Configure(conncfg)
 			if err != nil {
 				return nil, err
 			}
-			err = s.blk.StackRetrying().DoDialTCP(&conn, laddr.Port(), raddr, s.tcpDialTimeout, s.tcpDialRetries)
+			err = s.blk.StackRetrying().DoDialTCP(ctx, &conn, laddr.Port(), raddr, s.tcpDialTimeout, s.tcpDialRetries)
 			if err != nil {
 				return nil, err
 			}
-			var backoffs uint
-			for {
-				s.blk.backoff(backoffs)
-				backoffs++
-				state := conn.State()
-				if state == tcp.StateEstablished {
-					tc := tcpconn{
-						Conn:      &conn,
-						localAddr: net.TCPAddrFromAddrPort(laddr),
-					}
-					return tc, nil
-				} else if state == tcp.StateSynSent || state == tcp.StateSynRcvd || conn.AwaitingSynSend() {
-					if err = ctx.Err(); err != nil {
-						conn.Abort()
-						return nil, err
-					}
-				} else {
-					// Unexpected state, abort and terminate connection.
-					conn.Abort()
-					return errTCPFailedToConnect, nil
-				}
+			// Handshake done; peer may already have closed, leaving data to read.
+			tc := tcpconn{
+				ConnHandle: conn.HandleWith(nil),
+				localAddr:  net.TCPAddrFromAddrPort(laddr),
 			}
+			return tc, nil
 		} else {
 			// LISTEN TCP: passive connection. fulfills net.Listener interface.
-			pool, err := NewTCPPool(s.plcfg)
+			pool, err := s.blk.async.NewTCPPool(s.plcfg)
 			if err != nil {
 				return nil, err
 			}
@@ -242,7 +234,6 @@ func (s StackGo) SocketNetip(ctx context.Context, network string, family, sotype
 type udppktconn struct {
 	c     udp.PacketConn
 	laddr net.UDPAddr
-	raddr net.UDPAddr
 }
 
 var _ net.PacketConn = (*udppktconn)(nil)
@@ -252,10 +243,8 @@ func (u *udppktconn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	if err != nil {
 		return n, nil, err
 	}
-	u.raddr.IP, _ = ap.Addr().AppendBinary(u.raddr.IP[:0])
-	u.raddr.Port = int(ap.Port())
-	u.raddr.Zone = ""
-	return n, &u.raddr, nil
+	// Fresh address per datagram: callers may keep it to reply after later reads.
+	return n, net.UDPAddrFromAddrPort(ap), nil
 }
 
 func (u *udppktconn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
@@ -283,9 +272,9 @@ func (u *udppktconn) Write(b []byte) (int, error) {
 }
 func (u *udppktconn) RemoteAddr() net.Addr { return nil }
 
+// tcplistener adapts [tcp.Listener] to [net.Listener].
 type tcplistener struct {
 	l         tcp.Listener
-	closed    bool
 	sleep     lneto.BackoffStrategy
 	localAddr net.Addr
 }
@@ -301,65 +290,48 @@ func (l *tcplistener) Addr() net.Addr {
 
 func (l *tcplistener) Shutdown() { l.Close() }
 
+// Accept blocks until the next connection is accepted and returned or until it is closed.
+// It ignores [lneto.ErrExhausted] which cause dropped connections.
 func (l *tcplistener) Accept() (net.Conn, error) {
-	if l.closed {
-		return nil, net.ErrClosed
-	}
 	var backoffs uint
 	for {
-		if l.closed {
-			return nil, net.ErrClosed
+		c, err := l.l.TryAccept()
+		if err == nil {
+			return tcpconn{
+				ConnHandle: c,
+				localAddr:  l.localAddr,
+			}, nil
+		} else if err != lneto.ErrExhausted {
+			return nil, err // net.ErrClosed or failure.
 		}
-		n := l.l.NumberOfReadyToAccept()
-		if n == 0 {
-			backoff(l.sleep, backoffs)
-			backoffs++
-			continue
-		}
-		backoffs = 0
-		c, _, err := l.l.TryAccept()
-		if err != nil {
-			return nil, err
-		}
-		cc := tcpconn{
-			Conn:      c,
-			localAddr: l.localAddr,
-		}
-		return cc, nil
+		backoff(l.sleep, backoffs)
+		backoffs++
 	}
 }
 
-func (l *tcplistener) Close() error {
-	if l.closed {
-		return net.ErrClosed
-	}
-	err := l.l.Close()
-	l.closed = true
-	return err
-}
+func (l *tcplistener) Close() error { return l.l.Close() }
 
+// tcpconn adapts a [tcp.ConnHandle] to [net.Conn]. Pinned keeps a tcpconn from
+// operating on a pooled [tcp.Conn] after it is reused for another connection.
 type tcpconn struct {
-	*tcp.Conn
+	tcp.ConnHandle
 	localAddr net.Addr
 }
 
 var _ net.Conn = tcpconn{}
 
 func (c tcpconn) LnetoConn() *tcp.Conn {
-	return c.Conn
+	return c.ConnHandle.Conn()
 }
 
-func (c tcpconn) CloseWrite() error { return c.Conn.Close() }
+func (c tcpconn) CloseWrite() error { return c.ConnHandle.Close() }
 
 func (c tcpconn) LocalAddr() net.Addr {
 	return c.localAddr
 }
 
 func (c tcpconn) RemoteAddr() net.Addr {
-	return &net.TCPAddr{
-		IP:   c.Conn.RemoteAddr(),
-		Port: int(c.Conn.RemotePort()),
-	}
+	return net.TCPAddrFromAddrPort(c.ConnHandle.RemoteAddrPort())
 }
 
 type udpconn struct {

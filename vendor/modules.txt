@@ -14,14 +14,14 @@ github.com/go-viper/mapstructure/v2/internal/errors
 github.com/godbus/dbus/v5
 github.com/godbus/dbus/v5/introspect
 github.com/godbus/dbus/v5/prop
-# github.com/gookit/color v1.6.1
+# github.com/gookit/color v1.6.3
 ## explicit; go 1.18
 github.com/gookit/color
 # github.com/inconshreveable/mousetrap v1.1.0
 ## explicit; go 1.18
 github.com/inconshreveable/mousetrap
-# github.com/katbyte/go-kt v0.2.0
-## explicit; go 1.26
+# github.com/katbyte/go-kt v0.9.1
+## explicit; go 1.27.0
 github.com/katbyte/go-kt/clog
 github.com/katbyte/go-kt/cout
 github.com/katbyte/go-kt/version
@@ -35,7 +35,7 @@ github.com/pelletier/go-toml/v2/unstable
 # github.com/sagikazarmark/locafero v0.11.0
 ## explicit; go 1.23.0
 github.com/sagikazarmark/locafero
-# github.com/saltosystems/winrt-go v0.0.0-20260317170058-9c2fec580d96
+# github.com/saltosystems/winrt-go v0.0.0-20261015065339-8ef619c103a3
 ## explicit; go 1.18
 github.com/saltosystems/winrt-go
 github.com/saltosystems/winrt-go/internal/delegate
@@ -54,16 +54,19 @@ github.com/sirupsen/logrus
 github.com/sourcegraph/conc
 github.com/sourcegraph/conc/panics
 github.com/sourcegraph/conc/pool
-# github.com/soypat/cyw43439 v0.1.2-0.20260731160358-f2a6af121857
+# github.com/soypat/cyw43439 v0.2.0
 ## explicit; go 1.24
 github.com/soypat/cyw43439
 github.com/soypat/cyw43439/whd
-# github.com/soypat/lneto v0.3.2
+# github.com/soypat/lneto v0.4.0
 ## explicit; go 1.24
 github.com/soypat/lneto
 github.com/soypat/lneto/arp
+github.com/soypat/lneto/crypto/internal/lcrypto
+github.com/soypat/lneto/crypto/tlsraw
 github.com/soypat/lneto/dhcp/dhcpv4
 github.com/soypat/lneto/dns
+github.com/soypat/lneto/dns/edns0
 github.com/soypat/lneto/dns/mdns
 github.com/soypat/lneto/ethernet
 github.com/soypat/lneto/http/httpraw
@@ -110,7 +113,7 @@ github.com/spf13/viper/internal/features
 # github.com/subosito/gotenv v1.6.0
 ## explicit; go 1.18
 github.com/subosito/gotenv
-# github.com/tinygo-org/cbgo v0.0.4
+# github.com/tinygo-org/cbgo v0.1.0
 ## explicit; go 1.14
 github.com/tinygo-org/cbgo
 # github.com/tinygo-org/pio v0.3.0
@@ -126,8 +129,8 @@ go.yaml.in/yaml/v3
 # golang.org/x/exp v0.0.0-20260727155853-b88d891fe743
 ## explicit; go 1.25.0
 golang.org/x/exp/constraints
-# golang.org/x/sys v0.30.0
-## explicit; go 1.18
+# golang.org/x/sys v0.49.0
+## explicit; go 1.26.0
 golang.org/x/sys/unix
 golang.org/x/sys/windows
 # golang.org/x/text v0.28.0
@@ -140,10 +143,12 @@ golang.org/x/text/internal/utf8internal
 golang.org/x/text/runes
 golang.org/x/text/transform
 golang.org/x/text/unicode/norm
-# tinygo.org/x/bluetooth v0.16.0
+# tinygo.org/x/bluetooth v0.17.0
 ## explicit; go 1.25.0
 tinygo.org/x/bluetooth
-# tinygo.org/x/espradio v0.3.0
+tinygo.org/x/bluetooth/ble
+tinygo.org/x/bluetooth/hci
+# tinygo.org/x/espradio v0.5.0
 ## explicit; go 1.24.4
 tinygo.org/x/espradio
 tinygo.org/x/espradio/esp32
