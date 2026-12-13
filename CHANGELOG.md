@@ -1,3 +1,7 @@
+## Unreleased
+
+- **The licence is now AGPL-3.0.** Anyone who runs a changed copy for others over a network must share their changes.
+
 ## v0.1.4 (2026-09-13)
 
 - Use the shared [go-kt](https://github.com/katbyte/go-kt) packages for logging, console output and version reporting instead of local copies. The `ACORNVFD_LOG` variable and every command behave as before; colour tags are now rendered from arguments as well as format strings, matching the other tools.
