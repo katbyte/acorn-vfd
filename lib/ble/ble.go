@@ -150,7 +150,9 @@ loop:
 
 	// wait for the scan goroutine to return so a following Scan does not race the library's
 	// single-scan guard ("already calling Scan function"); Find restarts scans back to back
-	<-errCh
+	if err := <-errCh; err != nil {
+		return fmt.Errorf("scan: %w", err)
+	}
 
 	return nil
 }

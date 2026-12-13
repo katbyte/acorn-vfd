@@ -15,9 +15,9 @@ GOLANGCI_LINT=$(TOOLS_BIN)/golangci-lint
 # non-Go tools also live in .tools/bin at pinned versions, but the pins are here (dependabot
 # cannot bump them): shellcheck is a static haskell binary downloaded from its github release,
 # yamllint is python installed into a repo-local venv. both rebuild when this makefile changes.
-SHELLCHECK_VERSION=v0.11.0
+SHELLCHECK_VERSION=v0.12.0
 YAMLLINT_VERSION=1.38.0
-ZIZMOR_VERSION=v1.30.1
+ZIZMOR_VERSION=v1.33.1
 SHELLCHECK=$(TOOLS_BIN)/shellcheck
 YAMLLINT=$(TOOLS_BIN)/yamllint
 ZIZMOR=$(TOOLS_BIN)/zizmor

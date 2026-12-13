@@ -1,4 +1,4 @@
-//go:build esp32c3 || esp32c3_qemu_target || esp32s3 || esp32
+//go:build esp32c3 || esp32c3_qemu_target || esp32c6 || esp32s3 || esp32
 
 package espradio
 
@@ -502,8 +502,7 @@ func enable(config Config) error {
 	}
 	C.espradio_ensure_osi_ptr()
 
-	wifiISR = interrupt.New(wifiCPUInterrupt, wifiISRHandler)
-	wifiISR.Enable()
+	enableWiFiISR()
 	C.espradio_wifi_int_raise_priority()
 
 	C.espradio_prewire_wifi_interrupts()
@@ -1187,8 +1186,6 @@ func espradio_wifi_int_restore(wifi_int_mux unsafe.Pointer, tmp uint32) {
 	}
 	_ = tmp
 }
-
-var wifiISR interrupt.Interrupt
 
 // ─── OSI sync primitives ───────────────────────────────────────────────────────
 
