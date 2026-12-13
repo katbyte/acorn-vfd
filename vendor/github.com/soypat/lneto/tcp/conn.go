@@ -30,12 +30,12 @@ type Conn struct {
 	h          Handler
 	remoteAddr []byte
 
-	// writeLock holds the connection ID ([Handler.connid]) of the goroutine
+	// writeLock holds the connection handle ([Handler.handle]) of the goroutine
 	// that currently owns the write side via [Conn.Write] or [Conn.Flush].
 	// A zero value means no write is in progress. It serializes concurrent
 	// writers and lets [Conn.Close] acquire the write side before closing so it
 	// does not drop in-flight data (see issue #82).
-	writeLock atomic.Uint64
+	writeLock atomic.Uint32
 
 	_backoff lneto.BackoffStrategy
 	rdead    time.Time
@@ -46,12 +46,12 @@ type Conn struct {
 	ipID uint16
 }
 
-// reset must be called while holding [Conn.mu].
-func (conn *Conn) reset(h Handler) {
+// reset clears Conn state outside of [Handler]. Must be called while holding [Conn.mu].
+func (conn *Conn) reset() {
 	// Reset fields individually - DO NOT copy the mutex (undefined behavior in Go).
 	// "A Mutex must not be copied after first use." - sync package docs.
 	// Copying a locked mutex causes corruption on multi-core systems.
-	conn.h = h
+	// Do not copy Handler either: its connid is read concurrently by stacks, see [Handler.ConnectionID].
 	conn.remoteAddr = conn.remoteAddr[:0]
 	conn.rdead = time.Time{}
 	conn.wdead = time.Time{}
@@ -76,26 +76,16 @@ type ConnConfig struct {
 	// Logger sets the [Conn] logger.
 	// Lower level logging available at [Handler.SetLoggers] via [Conn.InternalHandler].
 	Logger *slog.Logger
-	// LossRecovery is the optional packet-loss recovery algorithm (RTO,
-	// congestion control, ...) for the connection. If set, Nanotime must also be
-	// set (else Configure returns an error). Leaving it nil disables loss
-	// recovery. See [LossRecovery].
-	LossRecovery LossRecovery
-	// Nanotime is the monotonic time source in nanoseconds (the func() int64
-	// convention used across lneto) that drives LossRecovery. It is required when
-	// LossRecovery is set and unused otherwise. The tcp package reads it only to
-	// stamp the loss-recovery hooks; it holds no clock itself.
-	Nanotime func() int64
+	// Policy is the optional transmit-steering algorithm (RTO, congestion
+	// control, ...) for the connection. nil disables it. A Policy needing time
+	// carries its own clock. See [Policy].
+	Policy Policy
 }
 
 // Configure should be called on any newly created connection before usage. See [ConnConfig].
 func (conn *Conn) Configure(config ConnConfig) (err error) {
 	if config.RWBackoff == nil {
 		return lneto.ErrMissingHALConfig
-	}
-	if config.LossRecovery != nil && config.Nanotime == nil {
-		// The tcp package holds no clock: a loss-recovery algorithm cannot run without it.
-		return lneto.ErrInvalidConfig
 	}
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
@@ -105,7 +95,7 @@ func (conn *Conn) Configure(config ConnConfig) (err error) {
 	}
 	conn._backoff = config.RWBackoff
 	conn.logger.log = config.Logger
-	conn.h.SetLossRecovery(config.LossRecovery, config.Nanotime)
+	conn.h.SetPolicy(config.Policy)
 	return nil
 }
 
@@ -144,6 +134,13 @@ func (conn *Conn) RemoteAddr() []byte {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	return conn.remoteAddr
+}
+
+// Err returns why the connection was aborted by the peer, i.e. [lneto.ErrConnRefused], or nil.
+func (conn *Conn) Err() error {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	return conn.abortErr
 }
 
 // State returns the TCP state of the socket.
@@ -209,7 +206,7 @@ func (conn *Conn) OpenActive(localPort uint16, remote netip.AddrPort, iss Value)
 	if err != nil {
 		return err
 	}
-	conn.reset(conn.h)
+	conn.reset()
 	raddr := remote.Addr()
 	if raddr.Is4() {
 		addr4 := raddr.As4()
@@ -231,7 +228,7 @@ func (conn *Conn) OpenListen(localPort uint16, iss Value) error {
 	if err != nil {
 		return err
 	}
-	conn.reset(conn.h)
+	conn.reset()
 	conn.debug("conn:listen", slog.Uint64("lport", uint64(localPort)))
 	return nil
 }
@@ -240,10 +237,12 @@ func (conn *Conn) OpenListen(localPort uint16, iss Value) error {
 // still ACKed normally but payload is dropped; future Read calls return io.EOF.
 // The write side is unaffected.
 // If [Conn.Close] is also called the connection is terminated.
-func (conn *Conn) CloseRead() error {
+func (conn *Conn) CloseRead() error { return conn.closeRead(conn.currentHandle()) }
+
+func (conn *Conn) closeRead(handle uint32) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	err := conn.checkPipeOpen()
+	err := conn.checkPipeOpen(handle)
 	if err != nil {
 		return err
 	}
@@ -252,12 +251,14 @@ func (conn *Conn) CloseRead() error {
 }
 
 // Close will initiate TCP close sequence. After Close is called future [Conn.Write] calls will fail with [net.ErrClosed].
-func (conn *Conn) Close() error {
-	connid, err := conn.acquireWriteLock(nil)
+func (conn *Conn) Close() error { return conn.close(conn.currentHandle()) }
+
+func (conn *Conn) close(handle uint32) error {
+	handle, err := conn.acquireWriteLock(handle, nil)
 	if err != nil {
 		return err
 	}
-	defer conn.releaseWriteLock(connid)
+	defer conn.releaseWriteLock(handle)
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	conn.trace("TCPConn.Close", slog.Uint64("lport", uint64(conn.h.localPort)), slog.Uint64("rport", uint64(conn.h.remotePort)))
@@ -270,7 +271,7 @@ func (conn *Conn) Abort() {
 	defer conn.mu.Unlock()
 	conn.trace("TCPConn.Abort", slog.Uint64("lport", uint64(conn.h.localPort)), slog.Uint64("rport", uint64(conn.h.remotePort)))
 	conn.h.Abort()
-	conn.reset(conn.h)
+	conn.reset()
 }
 
 // InternalHandler returns the internal [Handler] instance. The Handler contains lower level implementation logic for a TCP connection.
@@ -281,12 +282,14 @@ func (conn *Conn) InternalHandler() *Handler {
 }
 
 // Write writes argument data to the TCPConns's output buffer which is queued to be sent.
-func (conn *Conn) Write(b []byte) (int, error) {
-	connid, err := conn.acquireWriteLock(&conn.wdead)
+func (conn *Conn) Write(b []byte) (int, error) { return conn.write(conn.currentHandle(), b) }
+
+func (conn *Conn) write(handle uint32, b []byte) (int, error) {
+	handle, err := conn.acquireWriteLock(handle, &conn.wdead)
 	if err != nil {
 		return 0, err
 	}
-	defer conn.releaseWriteLock(connid)
+	defer conn.releaseWriteLock(handle)
 	rport := conn.RemotePort()
 	plen := len(b)
 	lport := conn.LocalPort()
@@ -299,7 +302,7 @@ func (conn *Conn) Write(b []byte) (int, error) {
 	n := 0
 	var backoffs uint
 	for len(b) > 0 {
-		if err := conn.checkPipe(connid, &conn.wdead); err != nil {
+		if err := conn.checkPipe(handle, &conn.wdead); err != nil {
 			return n, err
 		}
 		conn.mu.Lock()
@@ -331,15 +334,17 @@ func (conn *Conn) Write(b []byte) (int, error) {
 }
 
 // Flush blocks until all buffered TCP data has been sent.
-func (conn *Conn) Flush() error {
-	connid, err := conn.acquireWriteLock(&conn.wdead)
+func (conn *Conn) Flush() error { return conn.flush(conn.currentHandle()) }
+
+func (conn *Conn) flush(handle uint32) error {
+	handle, err := conn.acquireWriteLock(handle, &conn.wdead)
 	if err != nil {
 		return err
 	}
-	defer conn.releaseWriteLock(connid)
+	defer conn.releaseWriteLock(handle)
 	var backoffs uint
 	for conn.BufferedUnsent() != 0 {
-		if err := conn.checkPipe(connid, &conn.wdead); err != nil {
+		if err := conn.checkPipe(handle, &conn.wdead); err != nil {
 			return err
 		}
 		conn.backoff(backoffs)
@@ -351,9 +356,10 @@ func (conn *Conn) Flush() error {
 // Read reads data from the socket's input buffer. If the buffer is empty,
 // Read will block until data is available or connection closes.
 // Returns io.EOF when the remote has closed the connection and all buffered data has been read.
-func (conn *Conn) Read(b []byte) (int, error) {
+func (conn *Conn) Read(b []byte) (int, error) { return conn.read(conn.currentHandle(), b) }
+
+func (conn *Conn) read(handle uint32, b []byte) (int, error) {
 	conn.mu.Lock()
-	connID := conn.h.connid
 	lport := conn.h.localPort
 	rport := conn.h.remotePort
 	conn.mu.Unlock()
@@ -362,7 +368,7 @@ func (conn *Conn) Read(b []byte) (int, error) {
 	n := 0
 	for len(b) > 0 {
 		conn.mu.Lock()
-		if connID != conn.h.connid {
+		if handle != conn.h.handle.Load() {
 			conn.mu.Unlock()
 			return n, net.ErrClosed
 		}
@@ -382,8 +388,9 @@ func (conn *Conn) Read(b []byte) (int, error) {
 		} else {
 			state := conn.h.State()
 			rxRefuse := conn.h.shutdownRx
+			aborted := conn.h.isAborted()
 			conn.mu.Unlock()
-			if state.IsClosed() {
+			if state.IsClosed() && aborted {
 				return n, net.ErrClosed
 			} else if !state.RxDataOpen() || rxRefuse {
 				return n, io.EOF
@@ -397,22 +404,28 @@ func (conn *Conn) Read(b []byte) (int, error) {
 	return n, nil
 }
 
-// acquireWriteLock validates the connection is open and acquires the write lock
-// for the current connection, returning its connection ID. It serializes
+// currentHandle returns the connection handle of the current connection.
+// Methods taking a handle fail with [net.ErrClosed] once that connection ends.
+func (conn *Conn) currentHandle() uint32 {
+	conn.mu.Lock()
+	handle := conn.h.handle.Load() // TODO: does locking help?
+	conn.mu.Unlock()
+	return handle
+}
+
+// acquireWriteLock validates the connection handle is open and acquires the write lock
+// for it, returning handle. It serializes
 // concurrent writers: while another goroutine owns the write side it blocks with
 // backoff until that writer releases, the connection closes, or deadline elapses.
-// The returned connID must be released with [Conn.releaseWriteLock].
-func (conn *Conn) acquireWriteLock(deadline *time.Time) (connID uint64, err error) {
-	conn.mu.Lock()
-	connID = conn.h.connid
-	conn.mu.Unlock()
+// The returned handle must be released with [Conn.releaseWriteLock].
+func (conn *Conn) acquireWriteLock(handle uint32, deadline *time.Time) (uint32, error) {
 	var backoffs uint
 	for {
-		if err := conn.checkPipe(connID, deadline); err != nil {
+		if err := conn.checkPipe(handle, deadline); err != nil {
 			return 0, err
 		}
-		if conn.writeLock.CompareAndSwap(0, connID) {
-			return connID, nil
+		if conn.writeLock.CompareAndSwap(0, handle) {
+			return handle, nil
 		}
 		conn.backoff(backoffs)
 		backoffs++
@@ -420,16 +433,16 @@ func (conn *Conn) acquireWriteLock(deadline *time.Time) (connID uint64, err erro
 }
 
 // releaseWriteLock releases a write lock previously acquired by [Conn.acquireWriteLock].
-func (conn *Conn) releaseWriteLock(connID uint64) {
-	conn.writeLock.CompareAndSwap(connID, 0)
+func (conn *Conn) releaseWriteLock(handle uint32) {
+	conn.writeLock.CompareAndSwap(handle, 0)
 }
 
-func (conn *Conn) checkPipe(connID uint64, deadline *time.Time) (err error) {
+func (conn *Conn) checkPipe(handle uint32, deadline *time.Time) (err error) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 	if conn.abortErr != nil {
 		err = conn.abortErr
-	} else if connID != conn.h.connid || conn.h.State().IsClosed() {
+	} else if handle != conn.h.handle.Load() || conn.h.State().IsClosed() {
 		err = net.ErrClosed
 	} else if deadline != nil && !deadline.IsZero() && time.Since(*deadline) > 0 {
 		err = errDeadlineExceeded
@@ -437,12 +450,13 @@ func (conn *Conn) checkPipe(connID uint64, deadline *time.Time) (err error) {
 	return err
 }
 
-func (conn *Conn) checkPipeOpen() error {
+// checkPipeOpen must be called while holding [Conn.mu].
+func (conn *Conn) checkPipeOpen(handle uint32) error {
 	if conn.abortErr != nil {
 		return conn.abortErr
 	}
 	state := conn.h.State()
-	if state.IsClosed() {
+	if handle != conn.h.handle.Load() || state.IsClosed() {
 		return net.ErrClosed
 	}
 	return nil
@@ -465,8 +479,12 @@ func (conn *Conn) Demux(buf []byte, off int) (err error) {
 		return lneto.ErrMismatch
 	}
 	conn.trace("tcpconn.Recv", slog.Uint64("lport", uint64(conn.h.LocalPort())), slog.Uint64("rport", uint64(conn.h.remotePort)))
+	prevState := conn.h.State()
 	err = conn.h.Recv(buf[off:])
 	if err != nil {
+		if err == net.ErrClosed && prevState == StateSynSent {
+			conn.abortErr = lneto.ErrConnRefused
+		}
 		return err
 	}
 	if !conn.isRaddrSet() && conn.h.RemotePort() != 0 {
@@ -521,11 +539,16 @@ func (conn *Conn) isRaddrSet() bool {
 func (conn *Conn) SetDeadline(t time.Time) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	err := conn.setReadDeadline(t)
+	return conn.setDeadline(conn.h.handle.Load(), t)
+}
+
+// setDeadline must be called while holding [Conn.mu].
+func (conn *Conn) setDeadline(handle uint32, t time.Time) error {
+	err := conn.setReadDeadline(handle, t)
 	if err != nil {
 		return err
 	}
-	return conn.setWriteDeadline(t)
+	return conn.setWriteDeadline(handle, t)
 }
 
 // SetReadDeadline sets the deadline for future Read calls
@@ -533,12 +556,13 @@ func (conn *Conn) SetDeadline(t time.Time) error {
 func (conn *Conn) SetReadDeadline(t time.Time) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	return conn.setReadDeadline(t)
+	return conn.setReadDeadline(conn.h.handle.Load(), t)
 }
 
-func (conn *Conn) setReadDeadline(t time.Time) error {
+// setReadDeadline must be called while holding [Conn.mu].
+func (conn *Conn) setReadDeadline(handle uint32, t time.Time) error {
 	conn.trace("TCPConn.setReadDeadline:start")
-	err := conn.checkPipeOpen()
+	err := conn.checkPipeOpen(handle)
 	if err == nil {
 		conn.rdead = t
 	}
@@ -553,12 +577,13 @@ func (conn *Conn) setReadDeadline(t time.Time) error {
 func (conn *Conn) SetWriteDeadline(t time.Time) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	return conn.setWriteDeadline(t)
+	return conn.setWriteDeadline(conn.h.handle.Load(), t)
 }
 
-func (conn *Conn) setWriteDeadline(t time.Time) error {
+// setWriteDeadline must be called while holding [Conn.mu].
+func (conn *Conn) setWriteDeadline(handle uint32, t time.Time) error {
 	conn.trace("TCPConn.SetWriteDeadline:start")
-	err := conn.checkPipeOpen()
+	err := conn.checkPipeOpen(handle)
 	if err == nil {
 		conn.wdead = t
 	}
@@ -572,10 +597,100 @@ func (conn *Conn) deadlineExceeded(deadline *time.Time) bool {
 }
 
 // ConnectionID implements [lneto.StackNode].
-func (conn *Conn) ConnectionID() *uint64 {
+func (conn *Conn) ConnectionID() *atomic.Uint32 {
 	return conn.h.ConnectionID()
 }
 
 func (conn *Conn) backoff(consecutiveBackoffs uint) {
 	conn._backoff.Do(consecutiveBackoffs)
+}
+
+// HandleWith returns a handle bound to [Conn]'s current connection. Once that connection ends all [ConnHandle] methods return [net.ErrClosed].
+// HandleWith automates connection lifetime checks for cases like [tcp.Listener.TryAccept] where we'd otherwise require users to manage lifetime
+// through more limiting mechanisms like `defer` or pool management.
+//
+// The userData argument is attached to the [ConnHandle] for the duration of its life.
+func (conn *Conn) HandleWith(userData any) ConnHandle {
+	return ConnHandle{c: conn, handle: conn.currentHandle(), userdata: userData}
+}
+
+// ConnHandle is a [Conn] handle bound to a single connection. See [Conn.HandleWith].
+type ConnHandle struct {
+	c        *Conn
+	handle   uint32
+	userdata any
+}
+
+// UserData returns the empty interface that [ConnHandle] was created with at [Conn.HandleWith].
+func (p ConnHandle) UserData() any { return p.userdata }
+
+// Conn returns the underlying [Conn], which may have been reopened for another connection.
+func (p ConnHandle) Conn() *Conn { return p.c }
+
+// Read is [Conn.Read] bound to the connection handle.
+func (p ConnHandle) Read(b []byte) (int, error) { return p.c.read(p.handle, b) }
+
+// Write is [Conn.Write] bound to the connection handle.
+func (p ConnHandle) Write(b []byte) (int, error) { return p.c.write(p.handle, b) }
+
+// Flush is [Conn.Flush] bound to the connection handle.
+func (p ConnHandle) Flush() error { return p.c.flush(p.handle) }
+
+// Close is [Conn.Close] bound to the connection handle.
+func (p ConnHandle) Close() error { return p.c.close(p.handle) }
+
+// CloseRead is [Conn.CloseRead] bound to the connection handle.
+func (p ConnHandle) CloseRead() error { return p.c.closeRead(p.handle) }
+
+// SetDeadline is [Conn.SetDeadline] bound to the connection handle.
+func (p ConnHandle) SetDeadline(t time.Time) error {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	return p.c.setDeadline(p.handle, t)
+}
+
+// SetReadDeadline is [Conn.SetReadDeadline] bound to the connection handle.
+func (p ConnHandle) SetReadDeadline(t time.Time) error {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	return p.c.setReadDeadline(p.handle, t)
+}
+
+// SetWriteDeadline is [Conn.SetWriteDeadline] bound to the connection handle.
+func (p ConnHandle) SetWriteDeadline(t time.Time) error {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	return p.c.setWriteDeadline(p.handle, t)
+}
+
+// State returns the TCP state of the connection handle or [StateClosed] if it has ended.
+func (p ConnHandle) State() State {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	if p.handle != p.c.h.handle.Load() {
+		return StateClosed
+	}
+	return p.c.h.State()
+}
+
+// LocalPort returns the local port of the connection handle or zero if it has ended.
+func (p ConnHandle) LocalPort() uint16 {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	if p.handle != p.c.h.handle.Load() {
+		return 0
+	}
+	return p.c.h.LocalPort()
+}
+
+// RemoteAddrPort returns the remote address and port of the connection handle,
+// or the zero value if it has ended.
+func (p ConnHandle) RemoteAddrPort() netip.AddrPort {
+	p.c.mu.Lock()
+	defer p.c.mu.Unlock()
+	if p.handle != p.c.h.handle.Load() {
+		return netip.AddrPort{}
+	}
+	addr, _ := netip.AddrFromSlice(p.c.remoteAddr)
+	return netip.AddrPortFrom(addr, p.c.h.RemotePort())
 }

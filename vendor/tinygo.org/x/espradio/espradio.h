@@ -65,9 +65,14 @@ int rtc_get_reset_reason(int cpu_no);
 esp_err_t espradio_set_country_eu_manual(void);
 esp_err_t espradio_sta_set_config(const char *ssid, int ssid_len,
                                   const char *pwd, int pwd_len);
+esp_err_t espradio_set_channel(uint8_t channel);
 esp_err_t espradio_sniff_begin(uint8_t channel);
 esp_err_t espradio_sniff_end(void);
 uint32_t espradio_sniff_count(void);
+esp_err_t espradio_send_raw_frame(const void *buf, int len, int en_sys_seq);
+esp_err_t espradio_raw_tx_track(void);
+uint32_t espradio_raw_frames_sent(void);
+uint32_t espradio_raw_frames_failed(void);
 esp_err_t espradio_ap_set_config(const char *ssid, int ssid_len,
                                  const char *pwd, int pwd_len,
                                  uint8_t channel, int auth_open);
@@ -88,8 +93,15 @@ uint32_t  espradio_rom_ptrs_missing(void);
 esp_err_t espradio_netif_start_rx(int ap_mode);
 int       espradio_netif_rx_available(void);
 uint16_t  espradio_netif_rx_pop(void *dst, uint16_t dst_len);
+size_t    espradio_netif_rx_slot_size(void);
+void      espradio_netif_rx_ring_init(void *buf, size_t len);
+void     *espradio_netif_rx_ring_static(void);
+size_t    espradio_netif_rx_ring_static_size(void);
 int       espradio_netif_tx(void *buf, uint16_t len);
 void      espradio_netif_set_connected(int connected);
+int       espradio_netif_connected(void);
+void      espradio_netif_set_tx_enabled(int enabled);
+int       espradio_netif_tx_busy(void);
 esp_err_t espradio_netif_get_mac(uint8_t mac[6]);
 uint32_t  espradio_netif_rx_cb_count(void);
 uint32_t  espradio_netif_rx_cb_drop(void);

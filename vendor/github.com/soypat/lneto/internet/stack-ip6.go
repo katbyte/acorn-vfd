@@ -2,6 +2,7 @@ package internet
 
 import (
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/ethernet"
@@ -15,17 +16,17 @@ import (
 // It is meant to be embedded within StackNodes.
 // var _ lneto.StackNode = (*stackip6)(nil)
 type StackIPv6 struct {
-	connID uint64
+	connID atomic.Uint32
 	stackip6
 }
 
 func (stackip6 *StackIPv6) Reset(vld *lneto.Validator, maxNodes int) error {
-	stackip6.connID++
+	stackip6.connID.Add(1)
 	stackip6.reset6(vld, maxNodes)
 	return nil
 }
 
-func (stackip6 *StackIPv6) ConnectionID() *uint64 {
+func (stackip6 *StackIPv6) ConnectionID() *atomic.Uint32 {
 	return &stackip6.connID
 }
 
@@ -108,7 +109,9 @@ func (si6 *stackip6) demux6(carrierData []byte, offset int) error {
 	proto := ifrm.NextHeader()
 	node := si6.handlers.nodeByProto(uint16(proto))
 	if node == nil {
-		si6.handlers.info("ip6:demux.drop", slog.String("proto", proto.String()))
+		if internal.LogEnabled(si6.handlers.log, slog.LevelInfo) { // String allocates for unnamed protocols.
+			si6.handlers.info("ip6:demux.drop", slog.String("proto", proto.String()))
+		}
 		return lneto.ErrPacketDrop
 	}
 	payload := ifrm.Payload()

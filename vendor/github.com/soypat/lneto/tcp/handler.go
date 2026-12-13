@@ -3,6 +3,7 @@ package tcp
 import (
 	"io"
 	"net"
+	"sync/atomic"
 
 	"log/slog"
 
@@ -16,7 +17,12 @@ import (
 //
 // See [Conn] for a higher level abstraction of a TCP connection, and see [ControlBlock] for the low level state machine of a TCP connection.
 type Handler struct {
-	connid uint64
+	// connid is [lneto.StackNode.ConnectionID] value. Changes on clean close tx finish
+	// while handle stays unchanged so users holding a [ConnHandle] can keep reading until [io.EOF].
+	connid atomic.Uint32
+	// handle is used primarily by [ConnHandle] to keep track of
+	// instance validity throughout asynchronous user interaction similar to a generational handle.
+	handle atomic.Uint32
 	scb    ControlBlock
 	bufTx  ringTx
 	bufRx  internal.Ring
@@ -24,27 +30,51 @@ type Handler struct {
 	validator  lneto.Validator
 	localPort  uint16
 	remotePort uint16
-	// connid is a connection counter that is incremented each time a new
-	// connection is established via Open calls. This disambiguates whether
-	// Read and Write calls belong to the current connection.
 
 	optcodec OptionCodec
+	// Window scaling (RFC 7323 §2). wndShiftLocal is derived from the receive
+	// buffer in [Handler.SetBuffers], wndShiftPeer learned from the peer's offer.
+	// Scaling lives at the wire seam only: the ControlBlock always holds real
+	// octet counts, converted on frame read ([Handler.Recv]) and write
+	// ([Handler.wireWnd]).
+	wndShiftLocal uint8
+	wndShiftPeer  uint8
+	peerOfferedWS bool
 	// reasm tracks out-of-order segments staged in bufRx's free region. Always
 	// enabled once buffers are set (see [Handler.SetBuffers]).
-	reasm reassembly
-	// loss is the optional packet-loss recovery algorithm (RTO, congestion
-	// control, ...) driven from the rx/tx hooks. nil disables loss recovery, in
-	// which case the connection behaves as if no timing existed. nanotime is the
-	// monotonic time source (nanoseconds) passed to those hooks; it is non-nil
-	// whenever loss is non-nil (enforced by [Conn.Configure]). See [LossRecovery].
-	loss     LossRecovery
-	nanotime func() int64
+	reasm  reassembly
+	policy Policy
 
 	closing    bool
 	shutdownRx bool
 	// nRetransmit stores the number of times the oldest packet was retransmit.
 	nRetransmit    uint8
 	requeueControl bool
+	synUnsent      bool // Can't be derived from ControlBlock :(
+
+	// RESETTABLE STATE MUST BE ZEROED IN [Handler.reset]
+}
+
+// reset clears all state except [ControlBlock] state. So [Handler.State] will remain unchanged. See [Handler.Abort] for full reset.
+func (h *Handler) reset(localPort, remotePort uint16, iss Value) {
+	h.handle.Add(1)
+	h.connid.Add(1) // Accessed concurrently by stacks.
+	h.localPort = localPort
+	h.remotePort = remotePort
+	h.closing = false
+	h.shutdownRx = false
+	h.requeueControl = false
+	h.synUnsent = false
+	h.peerOfferedWS = false
+	// h.wndShiftLocal derived from local buffers which stay, so not reset.
+	h.wndShiftPeer = 0
+	h.nRetransmit = 0
+	if h.policyEnabled() {
+		h.policy.Reset()
+	}
+	h.reasm.clear() // preserve metadata capacity across reopen, drop held segments.
+	h.bufTx.ResetOrReuse(nil, 0, iss)
+	h.bufRx.Reset()
 }
 
 // SetLoggers sets the [slog.Logger] for the Handler and internal [ControlBlock].
@@ -53,8 +83,9 @@ func (h *Handler) SetLoggers(handler, scb *slog.Logger) {
 	h.scb.logger.log = scb
 }
 
-// ConnectionID returns the connection identifier which is incremented every time the connection is closed or open.
-func (h *Handler) ConnectionID() *uint64 {
+// ConnectionID returns the stack registration identifier. It changes every time the connection
+// is opened, aborted or done transmitting after a clean close; stacks discard the registration then.
+func (h *Handler) ConnectionID() *atomic.Uint32 {
 	return &h.connid
 }
 
@@ -74,32 +105,26 @@ func (h *Handler) SetBuffers(txbuf, rxbuf []byte, packets int) error {
 		h.bufRx.Buf = rxbuf
 	}
 	h.scb.SetRecvWindow(Size(h.bufRx.Size()))
+	h.wndShiftLocal = wndShiftFor(h.bufRx.Size())
 	h.bufRx.Reset()
 	h.reasm.reset(maxReasmSegments)
 	return h.bufTx.ResetOrReuse(txbuf, packets, 0)
 }
 
-// SetLossRecovery installs the packet-loss recovery algorithm and the monotonic
-// time source (nanoseconds, the func() int64 convention used across lneto) that
-// drives it. The tcp package keeps no clock of its own; nanotime is read only to
-// stamp the rx/tx hooks (see [LossRecovery]). Passing loss == nil disables loss
-// recovery. It should be set before the connection is opened.
-func (h *Handler) SetLossRecovery(loss LossRecovery, nanotime func() int64) {
-	h.loss = loss
-	h.nanotime = nanotime
+// SetPolicy installs the transmit-steering algorithm. nil disables it.
+// It should be set before the connection is opened. See [Policy].
+func (h *Handler) SetPolicy(policy Policy) {
+	h.policy = policy
 }
+func (h *Handler) policyEnabled() bool { return h.policy != nil }
 
-func (h *Handler) lossEnabled() bool { return h.loss != nil }
+// ControlBlock returns the state machine underlying the Handler, mainly so a
+// [Policy] can read the sequence spaces. Not for modification.
+func (h *Handler) ControlBlock() *ControlBlock { return &h.scb }
 
-// NextDeadline returns the monotonic-nanosecond instant at which the connection
-// must next be serviced by a transmit attempt (e.g. an RTO expiry), or 0 when
-// there is no deadline or no loss recovery is configured. See [LossRecovery].
-func (h *Handler) NextDeadline() int64 {
-	if h.loss == nil {
-		return 0
-	}
-	return h.loss.NextDeadline()
-}
+// Reassembly returns a live, read-only view of the held out-of-order data.
+// The view shares the Handler's lifetime and concurrency requirements.
+func (h *Handler) Reassembly() ReassemblyView { return ReassemblyView{r: &h.reasm} }
 
 // LocalPort returns the local port of the connection. Returns 0 if the connection is closed and uninitialized.
 func (h *Handler) LocalPort() uint16 {
@@ -125,6 +150,7 @@ func (h *Handler) OpenActive(localPort, remotePort uint16, iss Value) error {
 	// reset/Abort prepares a SCB for active connection by resetting state to closed.
 	h.scb.reset()
 	h.reset(localPort, remotePort, iss)
+	h.synUnsent = true
 	h.scb.SetRecvWindow(Size(h.bufRx.Size()))
 	return nil
 }
@@ -154,32 +180,9 @@ func (h *Handler) Abort() {
 	h.reset(0, 0, 0)
 }
 
-// reset clears all state except [ControlBlock] state. So [Handler.State] will remain unchanged.
-func (h *Handler) reset(localPort, remotePort uint16, iss Value) {
-	*h = Handler{
-		connid:     h.connid + 1,
-		scb:        h.scb,
-		localPort:  localPort,
-		remotePort: remotePort,
-		closing:    false,
-		shutdownRx: false,
-		// Persist configuration across reopen:
-		validator: h.validator,
-		loss:      h.loss,
-		nanotime:  h.nanotime,
-		logger:    h.logger,
-		// persist memory across repoen:
-		bufTx: h.bufTx,
-		bufRx: h.bufRx,
-		reasm: h.reasm,
-	}
-	if h.lossEnabled() {
-		h.loss.Reset()
-	}
-	h.reasm.clear() // preserve metadata capacity across reopen, drop held segments.
-	h.bufTx.ResetOrReuse(nil, 0, iss)
-	h.bufRx.Reset()
-}
+// isAborted reports whether connection state was discarded. Only [Handler.reset] clears
+// remotePort, and clean closes never reset: zero remotePort means aborted or never connected.
+func (h *Handler) isAborted() bool { return h.remotePort == 0 }
 
 // Recv receives an incoming TCP packet frame with the first byte being the first octet of the TCP frame.
 // The [Handler]'s internal state is updated if the packet is admitted successfully.
@@ -207,14 +210,21 @@ func (h *Handler) Recv(incomingPacket []byte) error {
 	}
 	payload := tfrm.Payload()
 	segIncoming := tfrm.Segment(len(payload))
+	if segIncoming.Flags.HasAny(FlagSYN) {
+		// Disable TCP fast open, force peer to retransmit.
+		payload, segIncoming.DATALEN = nil, 0
+	} else if h.peerOfferedWS {
+		// Peer windows arrive scaled once both sides offered scaling, but never on
+		// SYN segments (RFC 7323 §2.2). Restore real octets before the
+		// ControlBlock sees them.
+		segIncoming.WND <<= h.wndShiftPeer
+	}
 	if h.scb.IncomingIsKeepalive(segIncoming) {
 		h.info("tcp.Handler:rx-keepalive", slog.Uint64("port", uint64(h.localPort)))
 		return nil
 	}
 
-	// Notify loss recovery of the received segment (RTT sampling, timer
-	// management) and let it drop the segment before processing if it asks to.
-	if h.lossEnabled() && !h.loss.PreRx(segIncoming, h.nanotime()).Keep {
+	if h.policyEnabled() && !h.policy.PreRx(h, tfrm) {
 		return nil
 	}
 
@@ -224,7 +234,8 @@ func (h *Handler) Recv(incomingPacket []byte) error {
 	if h.reasm.enabled() && h.handleOutOfOrder(segIncoming, payload) {
 		return nil
 	}
-	if !h.shutdownRx && len(payload) > h.bufRx.Free() {
+	// After a zero window is advertised the ControlBlock refuses and ACKs data itself.
+	if !h.shutdownRx && len(payload) > h.bufRx.Free() && h.scb.RecvWindow() != 0 {
 		return lneto.ErrBufferFull
 	}
 
@@ -233,17 +244,25 @@ func (h *Handler) Recv(incomingPacket []byte) error {
 	err = h.scb.Recv(segIncoming)
 	if err != nil {
 		if h.scb.State() == StateClosed {
-			err = net.ErrClosed // Connection closed by RST; signal caller to tear down.
+			h.Abort()           // Closed by RST: do not leave Handler armed to resend SYN.
+			err = net.ErrClosed // Signal caller to tear down.
 		}
 		return err
+	}
+	if h.IsTxOver() {
+		// Clean close completed (CLOSED or TIME-WAIT with nothing left to send).
+		h.connid.Add(1)
 	}
 	if h.scb.State() == StateClosed {
 		// TCB aborted, likely because it received an ACK in LastAck state.
 		// Clean up connection now unless read pending.
 		return net.ErrClosed
 	}
-	if prevState != h.scb.State() {
+	if prevState != h.scb.State() && h.logenabled(slog.LevelInfo) {
 		h.info("tcp.Handler:rx-statechange", slog.Uint64("port", uint64(h.localPort)), slog.String("old", prevState.String()), slog.String("new", h.scb.State().String()), slog.String("rxflags", segIncoming.Flags.String()))
+	}
+	if h.policyEnabled() {
+		h.policy.PostRx(h, prevState, tfrm)
 	}
 	if segIncoming.DATALEN != 0 && h.shutdownRx && (h.scb.State() == StateFinWait1 || h.scb.State() == StateFinWait2) {
 		// soypat/lneto#50: the application is done in both directions — read side
@@ -273,6 +292,11 @@ func (h *Handler) Recv(incomingPacket []byte) error {
 			// Update TX ring buffer to free up acked data.
 			h.bufTx.RecvACK(segIncoming.ACK)
 		}
+		if h.bufTx.BufferedSent() == 0 {
+			// FIN occupies sequence space but is not retransmittable payload.
+			h.scb.dupack = 0
+			h.scb.nRetransmit = 0
+		}
 	}
 	if segIncoming.Flags.HasAny(FlagSYN) {
 		// Parse remote MSS from TCP options.
@@ -282,6 +306,11 @@ func (h *Handler) Recv(incomingPacket []byte) error {
 				if mss > 0 {
 					h.scb.snd.MSS = Size(mss)
 				}
+			}
+			if kind == OptWindowScale && len(data) == 1 {
+				// RFC 7323 §2.3: a shift above 14 is clamped, not rejected.
+				h.peerOfferedWS = true
+				h.wndShiftPeer = min(data[0], maxWndShift)
 			}
 			return nil
 		})
@@ -380,55 +409,61 @@ func (h *Handler) Send(b []byte) (int, error) {
 	if h.IsTxOver() {
 		return 0, net.ErrClosed
 	}
-	var now int64
-	if h.lossEnabled() {
-		now = h.nanotime()
-		if h.loss.PreTx(now).RetransmitAll {
-			// Go-back-N retransmission directed by loss recovery: rewind the
-			// send sequence and transmit buffer so unacknowledged data is resent
-			// from snd.UNA. Done before the early short-circuit below so an
-			// expired RTO retransmits even with no new data queued.
-			h.scb.RetransmitAll()
-			h.bufTx.RetransmitFromUNA()
+	tfrm, err := NewFrame(b)
+	if err != nil {
+		return 0, err
+	}
+	offset := uint8(5)
+	txLimit := TransmitUnlimited
+	var rtxAt Value
+	var rtx bool
+	if h.policyEnabled() {
+		// Hand the Policy a defined frame: zeroed header at the minimum offset.
+		// It may append options and raise the offset, which is read back below.
+		tfrm.ClearHeader()
+		tfrm.SetOffsetAndFlags(offset, 0)
+		limit, rtxFrom, doRtx := h.policy.PreTx(h, tfrm)
+		txLimit = limit
+		if limit == 0 {
+			h.info("tcp.Policy:newTxLimit=0") // Can cause headaches for users.
+		}
+		if doRtx {
+			rtxAt, rtx = h.bufTx.retransmitBoundary(rtxFrom)
+		}
+		if o, _ := tfrm.OffsetAndFlags(); o > offset && int(o)*4 < len(b) {
+			offset = o
 		}
 	}
 	awaitingSyn := h.AwaitingSynSend()
 	requeueControl := h.requeueControl
 	buffered := h.bufTx.BufferedUnsent()
-	if h.scb.State() == StateCloseWait && !h.closing && buffered == 0 && !h.scb.HasPending() {
-		// Remote closed with no application data left to send: initiate our own close.
-		// Checked here (not in Recv) so the application can still write in CLOSE-WAIT
-		// before Send is called, implementing the half-close per RFC 9293 §3.5.
-		h.closing = true
-	}
-	if !awaitingSyn && !requeueControl && buffered == 0 && !h.closing && !h.scb.HasPending() {
+	hasPending := rtx || h.scb.HasPending() // A directed resend is pending work even with nothing queued.
+	if !awaitingSyn && !requeueControl && buffered == 0 && !h.closing && !hasPending {
 		// Early nop short circuit.
 		return 0, nil
 	}
-	tfrm, err := NewFrame(b)
-	if err != nil {
-		return 0, err
-	}
-	if buffered == 0 && h.closing && (h.scb.State() != StateCloseWait || !h.scb.HasPending()) {
+	if buffered == 0 && h.closing && (h.scb.State() != StateCloseWait || !hasPending) {
 		// If Close called and no more data to be sent, terminate connection.
 		// In CLOSE-WAIT: wait until the pending ACK is sent first, since scb.Close()
 		// overwrites pending with [FIN|ACK] (unlike ESTABLISHED which merges via bitmask).
 		h.closing = false
-		err = h.scb.Close()
+		err := h.scb.Close()
 		if err != nil {
 			h.logerr("tcp.Handler.Close", slog.String("err", errstr(err)), slog.String("state", h.State().String()))
 			h.Abort()
 			return 0, io.EOF
 		}
 	}
-	offset := uint8(5)
+	// optHead is where the Handler's own options begin: after the fixed header
+	// and after any options the Policy already wrote, so neither clobbers the other.
+	optHead := int(offset) * 4
+	// Advertised MSS excludes options; subtract only the fixed header (RFC 6691).
 	mss := uint16(len(b) - sizeHeaderTCP)
 	var segment Segment
 	if awaitingSyn || requeueControl && h.scb.State() == StateSynSent {
 		// Handling init syn segment.
 		segment = ClientSynSegment(h.bufTx.iss, Size(h.bufRx.Size()))
-		h.optcodec.PutOption16(b[sizeHeaderTCP:], OptMaxSegmentSize, mss)
-		offset++
+		offset += h.putSynOptions(b[optHead:], mss, false)
 		if requeueControl {
 			h.info("tcp.Handler:requeue-syn", slog.Uint64("port", uint64(h.localPort)), slog.Uint64("rport", uint64(h.remotePort)))
 		}
@@ -439,25 +474,38 @@ func (h *Handler) Send(b []byte) (int, error) {
 			WND:   Size(h.bufRx.Free()),
 			Flags: synack,
 		}
-		h.optcodec.PutOption16(b[sizeHeaderTCP:], OptMaxSegmentSize, mss)
-		offset++
+		offset += h.putSynOptions(b[optHead:], mss, true)
 		h.info("tcp.Handler:requeue-synack", slog.Uint64("port", uint64(h.localPort)), slog.Uint64("rport", uint64(h.remotePort)))
 	} else if requeueControl {
 		h.requeueControl = false
 		return 0, nil
 	} else {
 		var ok bool
-		maxPayload := len(b) - sizeHeaderTCP
-		segment, ok = h.scb.PendingSegment(maxPayload)
+		maxPayload := len(b) - optHead
+		if rtx {
+			// Resends are not new data, so txLimit does not apply.
+			segment, ok = h.scb.PendingRetransmit(rtxAt, maxPayload)
+		}
+		if !ok {
+			if txLimit < Size(maxPayload) {
+				// Policy clamped new data.
+				maxPayload = int(txLimit)
+			}
+			segment, ok = h.scb.PendingSegment(maxPayload)
+		}
+		if !ok && buffered > 0 && txLimit > 0 && h.policyEnabled() {
+			// Probe a closed peer window. The probe octet is resent only by the
+			// Policy's retransmission timer, so none is sent without a Policy.
+			segment, ok = h.scb.ZeroWindowProbe()
+		}
 		segment.WND = h.recvWindow()
 		if !ok {
 			// No pending control segment or data to send. Yield.
 			return 0, nil
 		} else if segment.Flags == synack {
-			h.optcodec.PutOption16(b[sizeHeaderTCP:], OptMaxSegmentSize, mss)
-			offset++
+			offset += h.putSynOptions(b[optHead:], mss, true)
 		} else if segment.DATALEN > 0 {
-			n, err := h.bufTx.MakePacket(b[sizeHeaderTCP:sizeHeaderTCP+segment.DATALEN], segment.SEQ)
+			n, err := h.bufTx.MakePacket(b[optHead:optHead+int(segment.DATALEN)], segment.SEQ)
 			if err != nil {
 				return 0, err
 			}
@@ -474,24 +522,44 @@ func (h *Handler) Send(b []byte) (int, error) {
 	} else if prevState != h.scb.State() && h.logenabled(slog.LevelInfo) {
 		h.info("tcp.Handler:tx-statechange", slog.Uint64("port", uint64(h.localPort)), slog.String("oldState", prevState.String()), slog.String("newState", h.scb.State().String()), slog.String("txflags", segment.Flags.String()))
 	}
-	if h.lossEnabled() {
-		h.loss.PostTx(segment, now)
-	}
 	h.requeueControl = false
+	h.synUnsent = false
 	tfrm.SetSourcePort(h.localPort)
 	tfrm.SetDestinationPort(h.remotePort)
+	segment.WND = h.wireWnd(segment) // wire representation only; scb keeps real octets
 	tfrm.SetSegment(segment, offset)
 	tfrm.SetUrgentPtr(0)
 	datalen := int(offset)*4 + int(segment.DATALEN)
-	closedSuccess := prevState == StateTimeWait && segment.Flags.HasAny(FlagACK)
-	if closedSuccess {
-		h.reset(0, 0, 0)
-	} else if segment.Flags.HasAny(FlagRST) {
+	if h.policyEnabled() {
+		// Frame trimmed to what is actually emitted so the Policy's Payload()
+		// is the segment data and nothing more.
+		if sent, err := NewFrame(b[:datalen]); err == nil {
+			h.policy.PostTx(h, sent)
+		}
+	}
+	if segment.Flags.HasAny(FlagRST) {
 		// A sent RST aborts the connection: tear down local state now that the
 		// reset has been written to the wire (frame already in b).
 		h.Abort()
+	} else if h.IsTxOver() {
+		// Final ACK of clean close sent. Release stack registration but keep
+		// handle so Read can still drain buffered data and report io.EOF.
+		h.connid.Add(1)
 	}
 	return datalen, nil
+}
+
+// NextSegmentSYN returns syn=true if next outgoing segment is a handshake SYN.
+// This method is exported for use by [Policy] implementations to decide handshake-only options (window scale, SACK-permitted, timestamps).
+func (h *Handler) NextSegmentSYN() (syn, ack bool) {
+	state := h.scb.State()
+	if h.AwaitingSynSend() || h.requeueControl && state == StateSynSent {
+		return true, false // SYN initial/requeue.
+	} else if h.requeueControl && state == StateSynRcvd {
+		return true, true // SYNACK requeue.
+	}
+	pending := h.scb.pending[0]
+	return pending.HasAny(FlagSYN), pending.HasAny(FlagACK)
 }
 
 // Write implements [io.Writer] by copying b to a internal buffer to be sent over the network on the next
@@ -522,7 +590,7 @@ func (h *Handler) Read(b []byte) (n int, err error) {
 	}
 	if n == 0 && err == nil {
 		state := h.State()
-		if state.IsClosed() {
+		if state.IsClosed() && h.isAborted() {
 			err = net.ErrClosed
 		} else if !state.RxDataOpen() {
 			err = io.EOF
@@ -598,6 +666,51 @@ func (h *Handler) recvWindow() Size {
 	return 0
 }
 
+// maxWndShift is the RFC 7323 §2.2/§2.3 cap on the window-scale shift count and
+// maxWindow the largest window it permits: the 16-bit wire field at that shift.
+const (
+	maxWndShift = 14
+	maxWindow   = 0xFFFF << maxWndShift
+)
+
+// wndShiftFor returns the smallest window-scale shift with which a receive
+// buffer of bufSize octets can be advertised in the 16-bit window field.
+func wndShiftFor(bufSize int) (shift uint8) {
+	for shift < maxWndShift && bufSize>>shift > 0xFFFF {
+		shift++
+	}
+	return shift
+}
+
+// putSynOptions writes the option block shared by SYN and SYN-ACK segments.
+// MSS always, then the NOP-padded window-scale offer. An active SYN always
+// offers scaling, since a zero shift still lets the peer scale its own window
+// (RFC 7323 §2.5). A SYN-ACK echoes the offer only when the peer's SYN carried
+// it (§2.2). Returns the number of 32-bit header words written.
+func (h *Handler) putSynOptions(b []byte, mss uint16, isSynack bool) uint8 {
+	h.optcodec.PutOption16(b, OptMaxSegmentSize, mss)
+	words := uint8(1)
+	if (!isSynack || h.peerOfferedWS) && len(b) >= 8 {
+		b[4] = byte(OptNop)
+		h.optcodec.PutOption(b[5:], OptWindowScale, h.wndShiftLocal)
+		words++
+	}
+	return words
+}
+
+// wireWnd converts a segment's real window to its on-wire representation.
+// SYN segments are never scaled (RFC7323 §2.2), we cap SYN windows at maxuint16.
+func (h *Handler) wireWnd(seg Segment) Size {
+	wnd := seg.WND
+	if h.peerOfferedWS && !seg.Flags.HasAny(FlagSYN) {
+		wnd >>= h.wndShiftLocal
+	}
+	if wnd > 0xFFFF {
+		wnd = 0xFFFF
+	}
+	return wnd
+}
+
 // AwaitingSynResponse returns true if the Handler is an active client opened with [Handler.OpenActive] and has already sent out the first SYN packet to the remote client.
 func (h *Handler) AwaitingSynResponse() bool {
 	return h.remotePort != 0 && h.scb.State() == StateSynSent
@@ -624,7 +737,7 @@ func (h *Handler) AwaitingSynAck() bool {
 
 // AwaitingSynSend returns true if the Handler is an active client opened with [Handler.OpenActive] and not yet sent out the first SYN packet to the remote client.
 func (h *Handler) AwaitingSynSend() bool {
-	return h.remotePort != 0 && h.scb.State() == StateClosed
+	return h.synUnsent && h.scb.State() == StateClosed
 }
 
 // IsTxOver returns true if there is no more frames to encapsulate over the network.

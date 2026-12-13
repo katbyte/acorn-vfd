@@ -1,8 +1,8 @@
 package udp
 
 import (
-	"fmt"
 	"net"
+	"sync/atomic"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/internal"
@@ -12,7 +12,7 @@ import (
 // rx/tx ring buffers and datagram queues without locking or deadlines.
 // [Conn] wraps Handler to provide a goroutine-safe socket API.
 type Handler struct {
-	connid   uint64
+	connid   atomic.Uint32
 	rxRing   internal.Ring
 	rxDgrams []struct {
 		length uint16
@@ -25,15 +25,29 @@ type Handler struct {
 	closeCalled bool
 	lport       uint16
 	rport       uint16
+	mtu         uint16
+	// maxPayload is the largest datagram payload that fits in mtu after IP and UDP headers.
+	// Conservatively assumes IPv6 until [Conn.Open] sets the IP family.
+	maxPayload uint16
+
+	// RESETTABLE STATE MUST BE ZEROED IN [Handler.Abort]
 }
+
+const (
+	sizeIPv4Header = 20
+	sizeIPv6Header = 40
+)
 
 // Configure initializes the handler with the given buffer and queue configuration.
 // Increments the connection ID, invalidating any prior stack registration.
 func (h *Handler) Configure(cfg ConnConfig) error {
-	if len(cfg.RxBuf) < sizeHeader || len(cfg.TxBuf) < sizeHeader || cfg.RxQueueSize <= 0 || cfg.TxQueueSize <= 0 {
+	if len(cfg.RxBuf) < sizeHeader || len(cfg.TxBuf) < sizeHeader ||
+		cfg.RxQueueSize <= 0 || cfg.TxQueueSize <= 0 || int(cfg.MTU) <= sizeIPv6Header+sizeHeader {
 		return lneto.ErrInvalidConfig
 	}
-	h.connid++
+	h.mtu = cfg.MTU
+	h.setMaxPayload(sizeIPv6Header)
+	h.connid.Add(1)
 	h.rxRing = internal.Ring{Buf: cfg.RxBuf}
 	h.txRing = internal.Ring{Buf: cfg.TxBuf}
 	internal.SliceReuse(&h.rxDgrams, cfg.RxQueueSize)
@@ -117,7 +131,7 @@ func (h *Handler) Send(buf []byte) (int, error) {
 	dgram := internal.SliceDequeueFront(&h.txDgrams)
 	n, err := h.txRing.Read(buf[8 : 8+dgram.length])
 	if err != nil || n != int(dgram.length) {
-		panic(fmt.Sprintf("udp send handler failure %d %s", n, err))
+		panic("udp send handler failure")
 	}
 	ufrm.SetSourcePort(h.lport)
 	ufrm.SetDestinationPort(h.rport)
@@ -126,10 +140,14 @@ func (h *Handler) Send(buf []byte) (int, error) {
 }
 
 // Write enqueues a datagram payload for later transmission via [Handler.Send].
-// Returns [lneto.ErrExhausted] if the tx datagram queue is full.
+// Returns [lneto.ErrExhausted] if the tx datagram queue or buffer is full, retrying later may succeed.
+// Returns [lneto.ErrShortBuffer] if the datagram would exceed the configured MTU or the tx buffer size, which is permanent.
 func (h *Handler) Write(b []byte) (int, error) {
+	if len(b) > int(h.maxPayload) || len(b) > h.txRing.Size() {
+		return 0, lneto.ErrShortBuffer
+	}
 	free := cap(h.txDgrams) - len(h.txDgrams)
-	if free == 0 {
+	if free == 0 || h.txRing.Free() < len(b) {
 		return 0, lneto.ErrExhausted
 	}
 	_, err := h.txRing.Write(b)
@@ -139,6 +157,12 @@ func (h *Handler) Write(b []byte) (int, error) {
 	dgram := internal.SliceReclaim(&h.txDgrams)
 	dgram.length = uint16(len(b))
 	return len(b), nil
+}
+
+// setMaxPayload sets the payload limit for datagrams carried by an IP header of ipHdrLen bytes.
+// Configure guarantees mtu fits an IPv6 and UDP header so the subtraction does not underflow.
+func (h *Handler) setMaxPayload(ipHdrLen int) {
+	h.maxPayload = uint16(int(h.mtu) - ipHdrLen - sizeHeader)
 }
 
 // ReadNext dequeues the next received datagram into b. If b is smaller than the
@@ -152,13 +176,13 @@ func (h *Handler) ReadNext(b []byte) (int, error) {
 	dgram := internal.SliceDequeueFront(&h.rxDgrams)
 	n, err := h.rxRing.Read(b[:min(len(b), int(dgram.length))])
 	if err != nil {
-		panic(fmt.Sprintf("udp read handler failure %d %s", n, err))
+		panic("udp readnext rx ring failure")
 	}
 	discard := int(dgram.length) - len(b)
 	if discard > 0 {
 		err = h.rxRing.ReadDiscard(discard)
 		if err != nil {
-			panic(fmt.Sprintf("udp readdiscard handler failure %d %s", n, err))
+			panic("udp readnext discard failure")
 		}
 	}
 	return n, nil
@@ -178,13 +202,13 @@ func (h *Handler) Close() {
 // Abort resets the handler, discarding all buffered data and incrementing the
 // connection ID. Buffers are retained for reuse.
 func (h *Handler) Abort() {
-	*h = Handler{
-		connid:   h.connid + 1,
-		rxRing:   h.rxRing,
-		rxDgrams: h.rxDgrams[:0],
-		txRing:   h.txRing,
-		txDgrams: h.txDgrams[:0],
-	}
+	h.connid.Add(1)
+	h.rxDgrams = h.rxDgrams[:0]
+	h.txDgrams = h.txDgrams[:0]
+	h.closeCalled = false
+	h.lport = 0
+	h.rport = 0
+	h.setMaxPayload(sizeIPv6Header)
 	h.txRing.Reset()
 	h.rxRing.Reset()
 }

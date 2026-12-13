@@ -3,6 +3,7 @@ package internet
 import (
 	"io"
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/ethernet"
@@ -17,17 +18,17 @@ import (
 // var _ lneto.StackNode = (*stackip4)(nil)
 
 type StackIPv4 struct {
-	connID uint64
+	connID atomic.Uint32
 	stackip4
 }
 
 func (stackip4 *StackIPv4) Reset(vld *lneto.Validator, maxNodes int) error {
-	stackip4.connID++
+	stackip4.connID.Add(1)
 	stackip4.reset4(vld, maxNodes)
 	return nil
 }
 
-func (stackip4 *StackIPv4) ConnectionID() *uint64 {
+func (stackip4 *StackIPv4) ConnectionID() *atomic.Uint32 {
 	return &stackip4.connID
 }
 
@@ -136,7 +137,9 @@ func (si4 *stackip4) demux4(carrierData []byte, offset int) error {
 	// nodeIdx := getNodeByProto(sb.handlers, uint16(proto))
 	if node == nil {
 		// Drop packet.
-		si4.handlers.info("ip:demux.drop", internal.SlogAddr4("dstaddr", ifrm.DestinationAddr()), slog.String("proto", ifrm.Protocol().String()))
+		if internal.LogEnabled(si4.handlers.log, slog.LevelInfo) { // String allocates for unnamed protocols.
+			si4.handlers.info("ip:demux.drop", internal.SlogAddr4("dstaddr", ifrm.DestinationAddr()), slog.String("proto", ifrm.Protocol().String()))
+		}
 		return lneto.ErrPacketDrop
 	}
 	// Incoming CRC Validation of common IP Protocols.
@@ -158,11 +161,13 @@ func (si4 *stackip4) demux4(carrierData []byte, offset int) error {
 			si4.handlers.error("ip:demux.udpvalidatesize")
 			return err
 		}
-		frameLen := ufrm.Length()
-		ifrm.CRCWriteUDPPseudo(&crc, frameLen)
-		if crc.PayloadSum16(ufrm.RawData()[:frameLen]) != 0 {
-			si4.handlers.error("ip:demux.udpcrc")
-			return lneto.ErrBadCRC
+		if ufrm.CRC() != 0 {
+			frameLen := ufrm.Length()
+			ifrm.CRCWriteUDPPseudo(&crc, frameLen)
+			if crc.PayloadSum16(ufrm.RawData()[:frameLen]) != 0 {
+				si4.handlers.error("ip:demux.udpcrc")
+				return lneto.ErrBadCRC
+			}
 		}
 	}
 	totalLen := ifrm.TotalLength()

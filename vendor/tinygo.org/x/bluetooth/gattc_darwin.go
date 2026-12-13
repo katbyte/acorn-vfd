@@ -37,8 +37,10 @@ func (d Device) DiscoverServices(uuids []UUID) ([]DeviceService, error) {
 
 	d.prph.DiscoverServices(cbuuids)
 
-	// clear cache of services
-	d.services = make(map[UUID]DeviceService)
+	// Keep services found by earlier calls, the delegate routes callbacks through this map.
+	if d.services == nil {
+		d.services = make(map[UUID]DeviceService)
+	}
 
 	// wait on channel for service discovery
 	select {
@@ -69,7 +71,7 @@ func (d Device) DiscoverServices(uuids []UUID) ([]DeviceService, error) {
 		}
 
 		if slices.Contains(svcs, (DeviceService{})) {
-			return nil, errors.New("bluetooth: did not find all requested services")
+			return nil, ErrServiceNotFound
 		}
 
 		return svcs, nil
@@ -84,6 +86,9 @@ type uuidWrapper = UUID
 
 // Small helper to create a DeviceService object.
 func (d Device) makeService(dsvcuuid uuidWrapper, dsvc cbgo.Service) DeviceService {
+	if svc, ok := d.services[dsvcuuid]; ok && svc.service == dsvc {
+		return svc
+	}
 	svc := DeviceService{
 		deviceService: &deviceService{
 			uuidWrapper: dsvcuuid,
@@ -136,9 +141,6 @@ func (s DeviceService) DiscoverCharacteristics(uuids []UUID) ([]DeviceCharacteri
 
 	s.device.prph.DiscoverCharacteristics(cbuuids, s.service)
 
-	// clear cache of characteristics
-	s.characteristics = make([]DeviceCharacteristic, 0)
-
 	// wait on channel for characteristic discovery
 	select {
 	case <-s.device.charsChan:
@@ -174,7 +176,7 @@ func (s DeviceService) DiscoverCharacteristics(uuids []UUID) ([]DeviceCharacteri
 		}
 		for _, char := range chars {
 			if char == (DeviceCharacteristic{}) {
-				return nil, errors.New("bluetooth: did not find all requested characteristic")
+				return nil, ErrCharacteristicNotFound
 			}
 		}
 		return chars, nil
@@ -185,6 +187,12 @@ func (s DeviceService) DiscoverCharacteristics(uuids []UUID) ([]DeviceCharacteri
 
 // Small helper to create a DeviceCharacteristic object.
 func (s DeviceService) makeCharacteristic(uuid UUID, dchar cbgo.Characteristic) DeviceCharacteristic {
+	// Reuse the existing object so its callback and pending operations keep working.
+	for _, char := range s.characteristics {
+		if char.characteristic == dchar {
+			return char
+		}
+	}
 	char := DeviceCharacteristic{
 		deviceCharacteristic: &deviceCharacteristic{
 			uuidWrapper:    uuid,
@@ -234,7 +242,7 @@ func (c DeviceCharacteristic) Write(p []byte) (n int, err error) {
 
 	c.writeChan = nil
 	if err != nil {
-		return 0, err
+		return 0, attError(err)
 	}
 
 	return len(p), nil
@@ -289,7 +297,7 @@ func (c DeviceCharacteristic) EnableNotifications(callback func(buf []byte)) err
 
 	if err != nil {
 		c.callback = nil
-		return err
+		return attError(err)
 	}
 
 	// Clear callback after confirmed disable.
@@ -315,13 +323,12 @@ func (c *deviceCharacteristic) Read(data []byte) (n int, err error) {
 	case err := <-c.readChan:
 		c.readChan = nil
 		if err != nil {
-			return 0, err
+			return 0, attError(err)
 		}
 	case <-time.NewTimer(10 * time.Second).C:
 		c.readChan = nil
 		return 0, errors.New("timeout on Read()")
 	}
 
-	copy(data, c.characteristic.Value())
-	return len(c.characteristic.Value()), nil
+	return copyValue(data, c.characteristic.Value())
 }

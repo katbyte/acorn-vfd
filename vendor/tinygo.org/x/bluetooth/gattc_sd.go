@@ -10,6 +10,7 @@ import "C"
 import (
 	"device/arm"
 	"errors"
+	"io"
 	"runtime/volatile"
 	"unsafe"
 )
@@ -83,7 +84,7 @@ func (d Device) DiscoverServices(uuids []UUID) ([]DeviceService, error) {
 		shortUUIDs = make([]C.ble_uuid_t, sz)
 		for i, uuid := range uuids {
 			var errCode C.uint32_t
-			shortUUIDs[i], errCode = uuid.shortUUID()
+			shortUUIDs[i], errCode = shortUUIDFor(uuid)
 			if errCode != 0 {
 				return nil, Error(errCode)
 			}
@@ -131,7 +132,7 @@ func (d Device) DiscoverServices(uuids []UUID) ([]DeviceService, error) {
 		if startHandle == 0 {
 			// The event handler will set the start handle to zero if the
 			// service was not found.
-			return nil, errNotFound
+			return nil, ErrServiceNotFound
 		}
 
 		// Store the discovered service.
@@ -211,7 +212,7 @@ func (s DeviceService) DiscoverCharacteristics(uuids []UUID) ([]DeviceCharacteri
 		shortUUIDs = make([]C.ble_uuid_t, sz)
 		for i, uuid := range uuids {
 			var errCode C.uint32_t
-			shortUUIDs[i], errCode = uuid.shortUUID()
+			shortUUIDs[i], errCode = shortUUIDFor(uuid)
 			if errCode != 0 {
 				return nil, Error(errCode)
 			}
@@ -311,7 +312,7 @@ func (s DeviceService) DiscoverCharacteristics(uuids []UUID) ([]DeviceCharacteri
 	}
 
 	if len(uuids) > 0 && numFound != len(uuids) {
-		return nil, errNotFound
+		return nil, ErrCharacteristicNotFound
 	}
 
 	return characteristics, nil
@@ -457,7 +458,11 @@ func (c DeviceCharacteristic) Read(data []byte) (n int, err error) {
 	readingCharacteristic.handle_value.Set(0)
 	readingCharacteristic.length = 0
 
-	return
+	// The event handler copied only what fits in data.
+	if n > len(data) {
+		return len(data), io.ErrShortBuffer
+	}
+	return n, nil
 }
 
 // GetMTU returns the MTU for the characteristic.

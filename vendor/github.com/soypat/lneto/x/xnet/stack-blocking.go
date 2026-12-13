@@ -1,7 +1,9 @@
 package xnet
 
 import (
+	"context"
 	"errors"
+	"math"
 	"net"
 	"net/netip"
 	"time"
@@ -12,9 +14,10 @@ import (
 	"github.com/soypat/lneto/tcp"
 )
 
-const (
-	maxIter = 1000
-)
+// Blocking waits below are bounded by their deadline instead of an iteration
+// count: with a non-sleeping backoff such as [lneto.BackoffFlagGosched] a cap
+// of N spins expires well before the caller's timeout (~20ms for the former
+// 1000 iterations), so the timeout argument had no effect.
 
 var (
 	errDeadlineExceed = errors.New("cywnet: deadline exceeded")
@@ -31,16 +34,12 @@ func (s *StackAsync) StackBlocking(stackProtoBackoff lneto.BackoffStrategy) Stac
 }
 
 type StackBlocking struct {
-	async     *StackAsync
-	_backoff  lneto.BackoffStrategy
-	_nanotime func() int64
+	async    *StackAsync
+	_backoff lneto.BackoffStrategy
 }
 
 func (s StackBlocking) nanotime() int64 {
-	if s._nanotime != nil {
-		return s._nanotime()
-	}
-	return time.Now().UnixNano()
+	return s.async.mono.Nanotime()
 }
 
 func (s StackBlocking) deadlineTO(timeout time.Duration) int64 {
@@ -56,29 +55,26 @@ func (s StackBlocking) DoDHCPv4(reqAddr [4]byte, timeout time.Duration) (*DHCPRe
 	deadline := s.deadlineTO(timeout)
 	requested := false
 	var lastState dhcpv4.ClientState
-	for range maxIter {
+	for ok := true; ok; ok = s.checkDeadline(deadline) == nil {
 		s.async.mu.Lock()
 		state := s.async.dhcp.State()
 		s.async.mu.Unlock()
 		if state == lastState {
-			if err = s.checkDeadline(deadline); err != nil {
-				return nil, err
-			}
 			s.backoff(backoffs)
 			backoffs++
-		} else {
-			// State change indicates something happened.
-			backoffs = 0
-			lastState = state
-			requested = requested || state > dhcpv4.StateInit
-			if requested && state == dhcpv4.StateInit {
-				return nil, errors.New("DHCP NACK")
-			} else if state == dhcpv4.StateBound {
-				break // DHCP done succesfully.
-			}
+			continue
+		}
+		// State change indicates something happened.
+		backoffs = 0
+		lastState = state
+		requested = requested || state > dhcpv4.StateInit
+		if requested && state == dhcpv4.StateInit {
+			return nil, errors.New("DHCP NACK")
+		} else if state == dhcpv4.StateBound {
+			return s.async.ResultDHCP() // DHCP done succesfully.
 		}
 	}
-	return s.async.ResultDHCP()
+	return nil, errDeadlineExceed
 }
 
 func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (roundtrip time.Duration, err error) {
@@ -95,18 +91,14 @@ func (s StackBlocking) DoPing(hostAddr netip.Addr, timeout time.Duration) (round
 	}
 	start := time.Now()
 	var backoffs uint
-	for range maxIter {
+	for ok := true; ok; ok = time.Since(start) <= timeout {
 		s.async.mu.Lock()
 		completed, exists := s.async.icmp.PingPop(key)
 		s.async.mu.Unlock()
 		if !exists {
 			return 0, net.ErrClosed // lneto.ErrAborted
-		}
-		elapsed := time.Since(start)
-		if completed {
-			return elapsed, nil
-		} else if elapsed > timeout {
-			break
+		} else if completed {
+			return time.Since(start), nil
 		}
 		s.backoff(backoffs)
 		backoffs++
@@ -123,12 +115,10 @@ func (s StackBlocking) DoNTP(hostAddr netip.Addr, timeout time.Duration) (offset
 	deadline := s.deadlineTO(timeout)
 	var done bool
 	var backoffs uint
-	for range maxIter {
+	for ok := true; ok; ok = s.checkDeadline(deadline) == nil {
 		offset, done = s.async.ResultNTPOffset()
 		if done {
 			return offset, nil
-		} else if err = s.checkDeadline(deadline); err != nil {
-			return -1, err
 		}
 		s.backoff(backoffs)
 		backoffs++
@@ -143,76 +133,107 @@ func (s StackBlocking) DoResolveHardwareAddress6(addr netip.Addr, timeout time.D
 	}
 	var backoffs uint
 	deadline := s.deadlineTO(timeout)
-	for range maxIter {
+	for ok := true; ok; ok = s.checkDeadline(deadline) == nil {
 		hw, err = s.async.ResultResolveHardwareAddress6(addr)
 		if err == nil {
-			break
-		} else if err = s.checkDeadline(deadline); err != nil {
 			break
 		}
 		s.backoff(backoffs)
 		backoffs++
-		err = errDeadlineExceed // Ensure that if iterations done error is returned.
+	}
+	if err != nil {
+		err = errDeadlineExceed // Loop only ends on the deadline; err is stale.
 	}
 	ip4 := addr.As4()
 	s.async.arp.CacheRemove(ip4[:])
 	return hw, err
 }
 
-func (s StackBlocking) DoLookupIP(host string, timeout time.Duration) (addrs []netip.Addr, err error) {
-	return s.DoLookupIPType(host, timeout, dns.TypeA)
+func (s StackBlocking) DoLookupIP(dst []netip.Addr, host dns.Name, timeout time.Duration) (naddr int, err error) {
+	return s.DoLookupIPType(dst, host, timeout, dns.TypeA)
 }
 
-// DoLookupIPType resolves host for the given record type (dns.TypeA or dns.TypeAAAA),
-// blocking until a response arrives or the timeout elapses.
-func (s StackBlocking) DoLookupIPType(host string, timeout time.Duration, qtype dns.Type) (addrs []netip.Addr, err error) {
-	err = s.async.StartLookupIPType(host, qtype)
-	if err != nil {
-		return nil, err
-	}
+const (
+	// maxCNAMEqueries is the maximum number of queries DoLookupIPType sends while
+	// following CNAME-only answers, including the query for the original host.
+	maxCNAMEqueries = 3
+	// cnameAnswerHeadroom is how many answer records DoLookupIPType decodes beyond len(dst)
+	// for the CNAME records that precede the addresses they alias in a response.
+	cnameAnswerHeadroom = 8
+)
 
+// DoLookupIPType resolves host for the given record type (dns.TypeA or dns.TypeAAAA),
+// blocking until a response arrives or the timeout elapses. It writes up to len(dst) addresses
+// into dst and returns how many were written. CNAME-only answers are followed with a new
+// query for the canonical name.
+func (s StackBlocking) DoLookupIPType(dst []netip.Addr, host dns.Name, timeout time.Duration, qtype dns.Type) (naddr int, err error) {
+	if len(dst) == 0 {
+		return 0, lneto.ErrShortBuffer
+	}
 	deadline := s.deadlineTO(timeout)
+	nans := min(len(dst)+cnameAnswerHeadroom, math.MaxUint16)
+	txid, err := s.async.LookupIPStart(host, qtype, uint16(nans))
+	if err != nil {
+		return 0, err
+	}
+	// Pop whichever lookup is current on return so its slot is freed, timeouts included.
+	defer func() { s.async.LookupIPPop(txid) }()
+	for queries := 1; ; queries++ {
+		n, err := s.waitLookupIP(txid, deadline, dst)
+		if err != dns.ErrUnresolvedCNAME || queries == maxCNAMEqueries {
+			return n, err // nil(OK) or non-only-cname error.
+		}
+		hopTxid, err := s.async.LookupIPFollowCNAME(txid)
+		if err != nil {
+			return 0, err // txid still active: popped by defer.
+		}
+		txid = hopTxid
+	}
+}
+
+// waitLookupIP polls the lookup txid until it is done or the deadline passes.
+func (s StackBlocking) waitLookupIP(txid uint16, deadline int64, dst []netip.Addr) (n int, err error) {
 	var backoffs uint
-	for range maxIter {
-		addrs, completed, err := s.async.ResultLookupIP(host)
-		if completed {
-			return addrs, err
-		} else if err = s.checkDeadline(deadline); err != nil {
-			return nil, err
+	for ok := true; ok; ok = s.checkDeadline(deadline) == nil {
+		n, state, err := s.async.LookupIPResult(txid, dst)
+		if !state.InProgress() {
+			return n, err
 		}
 		s.backoff(backoffs)
 		backoffs++
 	}
-	return nil, errDeadlineExceed
+	return 0, errDeadlineExceed
 }
 
 var errTCPFailedToConnect = errors.New("tcp failed to connect")
 
-func (s StackBlocking) DoDialTCP(conn *tcp.Conn, localPort uint16, addrp netip.AddrPort, timeout time.Duration) (err error) {
+func (s StackBlocking) DoDialTCP(ctx context.Context, conn *tcp.Conn, localPort uint16, addrp netip.AddrPort, timeout time.Duration) (err error) {
 	err = s.async.DialTCP(conn, localPort, addrp)
 	if err != nil {
 		return err
 	}
-	err = s.waitDialTCP(conn, timeout)
+	err = s.waitDialTCP(ctx, conn, timeout)
 	if err != nil {
 		conn.Abort()
 	}
 	return err
 }
 
-func (s StackBlocking) waitDialTCP(conn *tcp.Conn, timeout time.Duration) (err error) {
+func (s StackBlocking) waitDialTCP(ctx context.Context, conn *tcp.Conn, timeout time.Duration) (err error) {
 	deadline := s.deadlineTO(timeout)
 	var backoffs uint
-	for range maxIter {
+	for ok := true; ok; ok = s.checkDeadline(deadline) == nil {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		state := conn.State()
 		if state == tcp.StateEstablished {
 			return nil
-		} else if state == tcp.StateSynSent || state == tcp.StateSynRcvd || conn.AwaitingSynSend() {
-			if err = s.checkDeadline(deadline); err != nil {
+		} else if state != tcp.StateSynSent && state != tcp.StateSynRcvd && !conn.AwaitingSynSend() {
+			// Unexpected state, abort and terminate connection.
+			if err = conn.Err(); err != nil {
 				return err
 			}
-		} else {
-			// Unexpected state, abort and terminate connection.
 			return errTCPFailedToConnect
 		}
 		s.backoff(backoffs)

@@ -85,6 +85,10 @@ static void espradio_bt_irq_stub(void *arg) {
 }
 
 static void espradio_bt_irq_prewire(void) {
+#ifdef __XTENSA__
+    /* CPU lines 28 to 30 are not BT lines on Xtensa. BLE init routes BT to 13 and 17. */
+    return;
+#endif
     if (s_bt_irq_wired) {
         return;
     }
@@ -129,6 +133,8 @@ void espradio_rom_hooks_init(void) {
  * entire RTC domain.  ESP-IDF disables these during normal startup. */
 static void espradio_disable_all_wdt(void) {
 #ifdef __XTENSA__
+#if !CONFIG_IDF_TARGET_ESP32
+    /* These RTC_CNTL offsets are for the S3. On the ESP32 they are STORE registers. */
     /* --- Clock glitch detector --- */
     /* RTC_CNTL_ANA_CONF_REG = 0x60008034, bit 20 = GLITCH_RST_EN */
     *(volatile uint32_t *)0x60008034 &= ~(1u << 20);        /* GLITCH_RST_EN=0 */
@@ -161,20 +167,21 @@ static void espradio_disable_all_wdt(void) {
     *(volatile uint32_t *)0x600080B0 = 0x50D83AA1;          /* unlock */
     *(volatile uint32_t *)0x60008098 &= ~(1u << 31);        /* WDT_EN=0 */
     *(volatile uint32_t *)0x600080B0 = 0;                   /* re-lock */
+#endif
 
-    /* --- Timer Group 0 MWDT --- */
-    /* TIMG_WDTWPROTECT_REG(0) = 0x6001F064, key = 0x50D83AA1 */
-    /* TIMG_WDTCONFIG0_REG(0)  = 0x6001F048, bit 31 = WDT_EN */
-    *(volatile uint32_t *)0x6001F064 = 0x50D83AA1;          /* unlock */
-    *(volatile uint32_t *)0x6001F048 &= ~(1u << 31);        /* WDT_EN=0 */
-    *(volatile uint32_t *)0x6001F064 = 0;                   /* re-lock */
-
-    /* --- Timer Group 1 MWDT --- */
-    /* TIMG_WDTWPROTECT_REG(1) = 0x60020064, key = 0x50D83AA1 */
-    /* TIMG_WDTCONFIG0_REG(1)  = 0x60020048, bit 31 = WDT_EN */
-    *(volatile uint32_t *)0x60020064 = 0x50D83AA1;          /* unlock */
-    *(volatile uint32_t *)0x60020048 &= ~(1u << 31);        /* WDT_EN=0 */
-    *(volatile uint32_t *)0x60020064 = 0;                   /* re-lock */
+    /* --- Timer Group 0 and 1 MWDT --- */
+    /* TIMG_WDTWPROTECT_REG = base + 0x64, key = 0x50D83AA1 */
+    /* TIMG_WDTCONFIG0_REG  = base + 0x48, bit 31 = WDT_EN */
+#if CONFIG_IDF_TARGET_ESP32
+    static const uint32_t timg_base[] = { 0x3FF5F000, 0x3FF60000 };
+#else
+    static const uint32_t timg_base[] = { 0x6001F000, 0x60020000 };
+#endif
+    for (int i = 0; i < 2; i++) {
+        *(volatile uint32_t *)(timg_base[i] + 0x64) = 0x50D83AA1;  /* unlock */
+        *(volatile uint32_t *)(timg_base[i] + 0x48) &= ~(1u << 31); /* WDT_EN=0 */
+        *(volatile uint32_t *)(timg_base[i] + 0x64) = 0;           /* re-lock */
+    }
 
 #else /* RISC-V (ESP32-C3) — different RTC_CNTL offsets, same TIMG offsets */
 
@@ -259,13 +266,19 @@ esp_err_t espradio_wifi_init(void) {
      * == cfg_base (not cfg_base+4), causing memcpy to overwrite cfg.osi_funcs
      * with size=44 and cfg.wpa_crypto_funcs.size with version=1.
      *
-     * Robust fix: align cfg to 256 bytes (>= sizeof(wifi_init_config_t)).
+     * The OR-offset issue requires at least 256-byte alignment.
      * Then cfg_base has its low 8 bits zero, so (cfg_base | offset) equals
      * (cfg_base + offset) for every field offset (< 256), regardless of which
      * field the compiler addresses.  aligned(8) was insufficient on ESP32
      * where higher-offset field writes (bit 3+) could OR back onto offset 0
-     * and zero cfg.osi_funcs. */
-    static wifi_init_config_t cfg __attribute__((aligned(256)));
+     * and zero cfg.osi_funcs.
+     *
+     * Use 512-byte alignment to avoid the Wi-Fi failure observed when
+     * cfg is placed at addr % 0x200 == 0x100. This workaround depends on
+     * the current linker layout and can stop working if that layout changes.
+     * See #68. */
+
+    static wifi_init_config_t cfg __attribute__((aligned(512)));
     memset(&cfg, 0, sizeof(cfg));
     cfg.osi_funcs              = s_heap_osi_funcs;
     cfg.static_rx_buf_num      = 10;
@@ -414,8 +427,10 @@ esp_err_t espradio_sta_set_config(const char *ssid, int ssid_len,
     }
     wifi_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    memcpy(cfg.sta.ssid, ssid, ssid_len);
-    memcpy(cfg.sta.password, pwd, pwd_len);
+    if (ssid_len) memcpy(cfg.sta.ssid, ssid, ssid_len);
+    if (pwd_len) memcpy(cfg.sta.password, pwd, pwd_len);
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     if (pwd_len > 0)
         cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     return esp_wifi_set_config(WIFI_IF_STA, &cfg);
@@ -429,13 +444,17 @@ esp_err_t espradio_ap_set_config(const char *ssid, int ssid_len,
     }
     wifi_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    memcpy(cfg.ap.ssid, ssid, ssid_len);
+    if (ssid_len) memcpy(cfg.ap.ssid, ssid, ssid_len);
     cfg.ap.ssid_len = (uint8_t)ssid_len;
-    memcpy(cfg.ap.password, pwd, pwd_len);
+    if (pwd_len) memcpy(cfg.ap.password, pwd, pwd_len);
     cfg.ap.channel = channel ? channel : 1;
     cfg.ap.max_connection = 4;
     cfg.ap.authmode = (auth_open || pwd_len == 0) ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
     return esp_wifi_set_config(WIFI_IF_AP, &cfg);
+}
+
+esp_err_t espradio_set_channel(uint8_t channel) {
+    return esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
 }
 
 static volatile uint32_t espradio_sniff_packets = 0;
@@ -467,3 +486,27 @@ esp_err_t espradio_sniff_end(void) {
 uint32_t espradio_sniff_count(void) {
     return espradio_sniff_packets;
 }
+
+// See esp_wifi_80211_tx in esp_wifi.h.
+esp_err_t espradio_send_raw_frame(const void *buf, int len, int en_sys_seq) {
+    return esp_wifi_80211_tx(WIFI_IF_STA, buf, len, en_sys_seq != 0);
+}
+
+static volatile uint32_t espradio_tx_ok = 0;
+static volatile uint32_t espradio_tx_fail = 0;
+
+// Runs in the WiFi task on each 802.11 tx completion.
+static void espradio_tx_done_cb(const esp_80211_tx_info_t *info) {
+    if (info->tx_status == WIFI_SEND_SUCCESS) espradio_tx_ok++;
+    else espradio_tx_fail++;
+}
+
+// Registers the tx done callback and zeroes the counters.
+esp_err_t espradio_raw_tx_track(void) {
+    espradio_tx_ok = 0;
+    espradio_tx_fail = 0;
+    return esp_wifi_register_80211_tx_cb(espradio_tx_done_cb);
+}
+
+uint32_t espradio_raw_frames_sent(void) { return espradio_tx_ok; }
+uint32_t espradio_raw_frames_failed(void) { return espradio_tx_fail; }

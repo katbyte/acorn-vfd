@@ -1,11 +1,13 @@
 package xnet
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/dns"
 	"github.com/soypat/lneto/tcp"
 )
 
@@ -61,21 +63,23 @@ func (s StackRetrying) DoNTP(ntpHost netip.Addr, timeout time.Duration, retries 
 	}
 	return -1, errRetriesExceeded
 }
-func (s StackRetrying) DoLookupIP(host string, timeout time.Duration, retries int) (addrs []netip.Addr, err error) {
+
+// DoLookupIP resolves host's IPv4 addresses, retrying on failure. See [StackBlocking.DoLookupIPType].
+func (s StackRetrying) DoLookupIP(dst []netip.Addr, host dns.Name, timeout time.Duration, retries int) (naddr int, err error) {
 	if !s.block.async.dnssv.IsValid() {
-		return nil, errNoDNSServer
+		return 0, errNoDNSServer
 	}
 	expectEnd := time.Now().Add(timeout * time.Duration(retries))
 	for range retries {
-		addrs, err = s.block.DoLookupIP(host, timeout)
+		naddr, err = s.block.DoLookupIP(dst, host, timeout)
 		if err == nil {
-			return addrs, nil
+			return naddr, nil
 		}
 	}
 	if time.Now().Before(expectEnd) {
-		return addrs, err
+		return naddr, err
 	}
-	return nil, errRetriesExceeded
+	return 0, errRetriesExceeded
 }
 
 func (s StackRetrying) DoResolveHardwareAddress6(addr netip.Addr, timeout time.Duration, retries int) (hw [6]byte, err error) {
@@ -92,10 +96,21 @@ func (s StackRetrying) DoResolveHardwareAddress6(addr netip.Addr, timeout time.D
 	return hw, errRetriesExceeded
 }
 
-func (s StackRetrying) DoDialTCP(conn *tcp.Conn, localPort uint16, addrp netip.AddrPort, timeout time.Duration, retries int) (err error) {
+func (s StackRetrying) DoDialTCP(ctx context.Context, conn *tcp.Conn, localPort uint16, addrp netip.AddrPort, timeout time.Duration, retries int) (err error) {
+	err = s.doDialTCP(ctx, conn, localPort, addrp, timeout, retries)
+	if err != nil {
+		conn.Abort()
+	}
+	return err
+}
+
+func (s StackRetrying) doDialTCP(ctx context.Context, conn *tcp.Conn, localPort uint16, addrp netip.AddrPort, timeout time.Duration, retries int) (err error) {
 	expectEnd := time.Now().Add(timeout * time.Duration(retries))
 	var firstErr error
 	for i := range retries {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if i == 0 || conn.State().IsClosed() {
 			err = s.block.async.DialTCP(conn, localPort, addrp)
 			if err != nil {
@@ -108,9 +123,9 @@ func (s StackRetrying) DoDialTCP(conn *tcp.Conn, localPort uint16, addrp netip.A
 			conn.RequeueControl()
 		}
 
-		err = s.block.waitDialTCP(conn, timeout)
-		if err == nil {
-			return nil
+		err = s.block.waitDialTCP(ctx, conn, timeout)
+		if err == nil || err == lneto.ErrConnRefused || ctx.Err() != nil {
+			return err // Success or final failure: retrying cannot help.
 		} else if firstErr == nil {
 			firstErr = err
 		}

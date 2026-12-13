@@ -3,7 +3,9 @@ package xnet
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"log/slog"
+	"math"
 	"net/netip"
 	"sync"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/soypat/lneto/arp"
 	"github.com/soypat/lneto/dhcp/dhcpv4"
 	"github.com/soypat/lneto/dns"
+	"github.com/soypat/lneto/dns/edns0"
 	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/internal"
 	"github.com/soypat/lneto/internet"
@@ -50,8 +53,12 @@ type StackAsync struct {
 	dnsUDP  internet.StackUDPPort
 	dns     dns.Client
 	ednsopt dns.Resource
-	lookup  dns.Message
 	dnssv   netip.Addr
+	dnsCtr  uint64 // Input to keyed hash for unpredictable DNS txids and ports, see [StackAsync.dnsRand16].
+
+	// ephPort drives sequential ephemeral-port allocation (see
+	// [StackAsync.ephemeralPort]); zero means not yet seeded.
+	ephPort uint32
 
 	ntpUDP internet.StackUDPPort
 	ntp    ntp.Client
@@ -60,10 +67,11 @@ type StackAsync struct {
 
 	sysprec int8 // NTP system precision.
 
+	mono internal.Monotonic
 	prng uint32
+	key  [16]byte // See [tcp.ISN].
 
-	addrBuf    [6]byte // Temporary buffer for As4()/HardwareAddr6() results to avoid heap escapes.
-	addrbufnip [4]netip.Addr
+	addrBuf [6]byte // Temporary buffer for As4()/HardwareAddr6() results to avoid heap escapes.
 
 	stats Statistics
 
@@ -82,7 +90,11 @@ type StackConfig struct {
 
 	DNSServer netip.Addr
 	NTPServer netip.Addr
-	RandSeed  int64
+	// RandSeed used to generate pseudo-random numbers for protocol functioning. See [StackConfig.Entropy].
+	RandSeed int64
+	// Entropy reads from a source of true randomness to dst. Must return data read n=len(dst) or an error indicating why buffer was not filled.
+	// "Good" entropy is required for compliance with RFC 6528 ISN generation.
+	Entropy func(dst []byte) (n int, _ error)
 	// Hostname is used for DHCP hostname and ICMP ID.
 	Hostname string
 
@@ -101,12 +113,18 @@ type StackConfig struct {
 	MaxActiveTCPPorts, MaxActiveUDPPorts uint16
 	// MTU sets the maximum transmission unit, which is the maximum size of the Ethernet payload
 	// not including ethernet header, ethernet CRC. It is determined by the NIC hardware and the route the packets take over the network.
-	// By far the most common value for MTU is 1500 as specified by IEEE 802.3.
+	// By far the most common value for MTU is 1500 as specified by IEEE 802.3. Jumbo/TUN MTUs up to 65535 allowed.
 	MTU uint16
+	// MaxDNSLookups limits how many DNS lookups may be active at once. Zero defaults to 2.
+	// CNAME restart/hops happen over a single lookup.
+	MaxDNSLookups uint16
 	// Accept multicast ethernet and IP packets. Needed for MDNS.
 	AcceptMulticast bool
 	// Accept broadcast IPv4 packets. Needed for managing access points and DHCPv4 servers.
 	AcceptIPv4Broadcast bool
+	// Nanotime provides a monotonic time source to StackAsync. Since Nanotime is required for secure TCP operation
+	// if not provided will use [time.Since] in its stead.
+	Nanotime func() int64
 	// Logger receives the stack's Debug and DebugErr output. A nil Logger silences
 	// them; the heap allocation probe still runs so allocation bisection keeps working.
 	Logger *slog.Logger
@@ -125,8 +143,8 @@ func (s *StackAsync) IngressEthernet(ethernetFrame []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stats.TotalReceived += uint64(len(ethernetFrame))
-	err := s.link.Demux(ethernetFrame, 0)
 	debugPacket("IN ", ethernetFrame)
+	err := s.link.Demux(ethernetFrame, 0)
 	if err == nil {
 		s.arpt.learnFromIngressEthernet(ethernetFrame)
 	}
@@ -213,9 +231,23 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	linkNodes := 2 // ARP and IPv4 nodes
 	s.ipv6enabled = ipv6Enabled
 	s.stack6 = nil
+	s.mono.Config(cfg.Nanotime)
+	if cfg.Entropy != nil {
+		n, err := cfg.Entropy(s.key[:])
+		if err == nil && n != len(s.key) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		// Best attempt at randomness.
+		binary.LittleEndian.PutUint64(s.key[:], uint64(cfg.RandSeed))
+		binary.LittleEndian.PutUint64(s.key[8:], uint64(s.mono.Nanotime()))
+	}
+
 	if s.ipv6enabled {
 		linkNodes = 3 // IPv6
-		s.Debug("ipv6 enabled")
 		err = cfg.IPv6Stack.Reset6(&cfg)
 		if err != nil {
 			s.ipv6enabled = false
@@ -249,6 +281,7 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	s.setAcceptMulticast4(cfg.AcceptMulticast)
 	s.ip4.SetAcceptBroadcast4(cfg.AcceptIPv4Broadcast)
 	s.arpt.passivePeers = uint8(cfg.PassivePeers)
+	s.arpt.subnet4 = ipv4.Prefix{} // Not in resetARP: SetHardwareAddr keeps the subnet.
 	err = s.resetARP()
 	if err != nil {
 		return err
@@ -298,8 +331,16 @@ func (s *StackAsync) Reset(cfg StackConfig) (err error) {
 	if cfg.DNSServer.IsValid() {
 		s.dnssv = cfg.DNSServer
 	}
+	maxDNSLookups := cfg.MaxDNSLookups
+	if maxDNSLookups == 0 {
+		maxDNSLookups = 2
+	}
+	// port selected from stochastic source later on.
+	err = s.dns.Configure(dns.ClientConfig{LocalPort: dns.ClientPort, MaxLookups: maxDNSLookups})
+	if err != nil {
+		return err
+	}
 	if s.ipv6enabled {
-		s.Debug("registering IPv6 to ethernet")
 		err = s.link.RegisterEthernet(s.stack6.IPv6Stack())
 		if err != nil {
 			return err
@@ -350,6 +391,23 @@ func (s *StackAsync) Prand32() (randval uint32) {
 	randval = s.prand32()
 	s.mu.Unlock()
 	return randval
+}
+
+// ephemeralPort returns the next port of the IANA dynamic range (49152-65535,
+// RFC 6335 §6), allocated sequentially from a random per-stack start so a port is
+// revisited only after the full 16384-port cycle. Random selection instead reuses
+// a recent port at birthday-paradox rates, and a reused 4-tuple can collide with
+// state the previous conversation left behind (a TIME-WAIT, a NAT flow entry)
+// which swallows the new SYN.
+func (s *StackAsync) ephemeralPort() uint16 {
+	s.mu.Lock()
+	if s.ephPort == 0 {
+		s.ephPort = s.prand32()%16384 | 1
+	}
+	port := 49152 + s.ephPort%16384
+	s.ephPort++
+	s.mu.Unlock()
+	return uint16(port)
 }
 
 func (s *StackAsync) prand32() uint32 {
@@ -469,10 +527,10 @@ func (s *StackAsync) DialUDP(conn *udp.Conn, localPort uint16, addrp netip.AddrP
 	return lneto.ErrInvalidAddr
 }
 
-func (s *StackAsync) DialTCP(conn *tcp.Conn, localPort uint16, addrp netip.AddrPort) (err error) {
-	addr := addrp.Addr()
+func (s *StackAsync) DialTCP(conn *tcp.Conn, localPort uint16, raddrp netip.AddrPort) (err error) {
+	addr := raddrp.Addr()
 	if addr.Is4() {
-		return s.DialTCP4(conn, localPort, addrp.Addr().As4(), addrp.Port())
+		return s.DialTCP4(conn, localPort, raddrp.Addr().As4(), raddrp.Port())
 	} else if s.ipv6enabled && addr.Is6() {
 		// stack6 is guarded by s.mu (the single stack lock), just like the IPv4
 		// path locks inside DialTCP4. Hold it here so the port-handler mutation is
@@ -480,7 +538,9 @@ func (s *StackAsync) DialTCP(conn *tcp.Conn, localPort uint16, addrp netip.AddrP
 		// since we already hold s.mu (Prand32 would deadlock).
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.stack6.DialTCP6(conn, localPort, addr.As16(), addrp.Port(), tcp.Value(s.prand32()))
+		raddr := addr.As16()
+		laddr := s.stack6.Addr6()
+		return s.stack6.DialTCP6(conn, localPort, raddr, raddrp.Port(), tcp.ISN(&s.key, s.mono.Nanotime(), laddr[:], raddr[:], localPort, raddrp.Port()))
 	}
 	return lneto.ErrInvalidAddr
 }
@@ -511,7 +571,7 @@ func (s *StackAsync) DialTCP4(conn *tcp.Conn, localPort uint16, raddr [4]byte, r
 	if err != nil {
 		return err
 	}
-	err = conn.OpenActive(localPort, netip.AddrPortFrom(netip.AddrFrom4(raddr), rport), tcp.Value(s.prand32()))
+	err = conn.OpenActive(localPort, netip.AddrPortFrom(netip.AddrFrom4(raddr), rport), s.isn4(raddr[:], rport, localPort))
 	if err != nil {
 		return err
 	}
@@ -526,7 +586,7 @@ func (s *StackAsync) DialTCP4(conn *tcp.Conn, localPort uint16, raddr [4]byte, r
 func (s *StackAsync) ListenTCP4(conn *tcp.Conn, localPort uint16) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err = conn.OpenListen(localPort, tcp.Value(s.prand32()))
+	err = conn.OpenListen(localPort, s.isn4(conn.RemoteAddr(), uint16(s.prand32()), localPort))
 	if err != nil {
 		return err
 	}
@@ -536,6 +596,18 @@ func (s *StackAsync) ListenTCP4(conn *tcp.Conn, localPort uint16) (err error) {
 		return err
 	}
 	return nil
+}
+
+func (s *StackAsync) isn4(raddr []byte, rport, lport uint16) tcp.Value {
+	var localaddr [10]byte
+	ip4 := s.ip4.Addr4()
+	localmac := s.link.HardwareAddr6()
+	copy(localaddr[:], ip4[:])
+	copy(localaddr[4:], localmac[:]) // MAC is added safety against spoofers.
+	if len(raddr) == 0 {
+		raddr = s.addrBuf[:] // use garbage in addrBuf.
+	}
+	return tcp.ISN(&s.key, s.mono.Nanotime(), localaddr[:], raddr, lport, rport)
 }
 
 func (s *StackAsync) RegisterListenerTCP(listener *tcp.Listener) (err error) {
@@ -589,39 +661,73 @@ func (s *StackAsync) RegisterListenerUDP6(pktconn *udp.PacketConn) (err error) {
 	return s.stack6.RegisterListenerUDP6(pktconn)
 }
 
-var errNoDNSServer = errors.New("no DNS server- did DHCP complete? You can set a predetermined DNS server in Stack configuration")
+var (
+	errDNSv6Transport = errors.New("DNS query over IPv6 transport not supported; configure an IPv4 DNS server")
+	errNoDNSServer    = errors.New("no DNS server- did DHCP complete? You can set a predetermined DNS server in Stack configuration")
+)
 
-var errDNSv6Transport = errors.New("DNS query over IPv6 transport not supported; configure an IPv4 DNS server")
-
-func (s *StackAsync) StartLookupIP(host string) error {
-	return s.StartLookupIPType(host, dns.TypeA)
+// newDNSTxid returns a txid that is non-zero, unused by active lookups and unpredictable.
+func (s *StackAsync) newDNSTxid() uint16 {
+	return s.dns.NextFreeTxid(s.dnsRand16())
 }
 
-// StartLookupIPType begins resolving host for the given record type (e.g. dns.TypeA
-// or dns.TypeAAAA). The DNS query is always carried over IPv4 to the configured DNS
-// server; resolving over an IPv6 DNS transport is not yet supported.
-func (s *StackAsync) StartLookupIPType(host string, qtype dns.Type) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.dnssv.IsValid() {
-		return errNoDNSServer
-	}
-	if !s.dnssv.Is4() {
-		return errDNSv6Transport
-	}
-	name, err := dns.NewName(host)
-	if err != nil {
-		return err
-	}
+// dnsRand16 returns secure keyed hash to prevent spoofing attacks via DNS port/txid.
+func (s *StackAsync) dnsRand16() uint16 {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], s.dnsCtr)
+	s.dnsCtr++
+	return uint16(internal.SipHash24(&s.key, buf[:]))
+}
 
+// LookupIPStart starts host resolution for type dns.TypeA/dns.TypeAAAA returning the lookup key for [StackAsync.LookupIPResult].
+// nAns limits answer records decoded from response; CNAME records precede addresses so leave headroom for them.
+// Up to [StackConfig.MaxDNSQueries] lookups may be active at once after which [lneto.ErrExhausted] is returned.
+// The lookup txid must be "released" after completion/end with [StackAsync.LookupIPPop].
+func (s *StackAsync) LookupIPStart(host dns.Name, qtype dns.Type, nAns uint16) (txid uint16, err error) {
+	// No defer: TinyGo will not inline functions with defer and emits unlock code per return.
+	s.mu.Lock()
+	txid, err = s.lookupIPStart(host, qtype, nAns)
+	s.mu.Unlock()
+	return txid, err
+}
+
+func (s *StackAsync) lookupIPStart(host dns.Name, qtype dns.Type, nans uint16) (txid uint16, err error) {
+	if !s.dnssv.IsValid() {
+		return 0, errNoDNSServer
+	} else if !s.dnssv.Is4() {
+		return 0, errDNSv6Transport
+	} else if s.dns.NumLookups() == s.dns.MaxLookups() {
+		return 0, lneto.ErrExhausted
+	}
+	if s.dns.NumLookups() == 0 {
+		// Client is idle, randomize port for spoof attack protection (RFC 5452).
+		const ports2check = 16 // O(n*m), keep small
+		const increment = 4    // sometimes ports occupied in consecutive batches.
+		const lim = math.MaxUint16 - 1024 - ports2check*increment
+		startport := 1024 + s.dnsRand16()%lim
+		port := s.udps.NextFreePort(startport, increment, ports2check)
+		if port == 0 {
+			return 0, lneto.ErrExhausted // This should be quite rare.
+		}
+		err = s.dns.Configure(dns.ClientConfig{LocalPort: port, MaxLookups: uint16(s.dns.MaxLookups())})
+		if err != nil {
+			return 0, err
+		}
+		*(*[4]byte)(s.addrBuf[:4]) = s.dnssv.As4()
+		s.dnsUDP.SetStackNode(&s.dns, s.addrBuf[:4], dns.ServerPort)
+		err = s.udps.RegisterMACFiltered(&s.dnsUDP, nil)
+		if err != nil {
+			return 0, err
+		}
+	}
 	// EDNS0 buffer size: MTU minus overhead for IP+UDP headers and safety margin.
 	// 100 bytes covers IPv4 max header (60) + UDP (8) + 32 byte margin.
-	s.ednsopt.SetEDNS0(uint16(s.link.MTU())-100, 0, 0, nil)
-	rand := s.prand32()
-	err = s.dns.StartResolve(uint16(rand>>1)+1024, uint16(rand), dns.ResolveConfig{
+	edns0.SetResource(&s.ednsopt, uint16(s.link.MTU())-100, 0, 0, nil)
+	txid = s.newDNSTxid()
+	err = s.dns.LookupStart(txid, dns.LookupConfig{
 		Questions: []dns.Question{
 			{
-				Name:  name,
+				Name:  host,
 				Type:  qtype,
 				Class: dns.ClassINET,
 			},
@@ -630,33 +736,60 @@ func (s *StackAsync) StartLookupIPType(host string, qtype dns.Type) error {
 			s.ednsopt,
 		},
 		EnableRecursion: true,
+		// CNAME records occupy answer slots before the addresses they alias.
+		MaxResponseAnswers: nans,
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
-	*(*[4]byte)(s.addrBuf[:4]) = s.dnssv.As4()
-	s.dnsUDP.SetStackNode(&s.dns, s.addrBuf[:4], dns.ServerPort)
-	err = s.udps.RegisterMACFiltered(&s.dnsUDP, nil)
-	return err
+	return txid, nil
 }
 
-var (
-	errDNSNotDone = errors.New("DNS not done")
-	errDNSNoAns   = errors.New("no address in DNS answer")
-)
-
-func (s *StackAsync) ResultLookupIP(host string) ([]netip.Addr, bool, error) {
+// LookupIPFollowCNAME restarts lookup txid if response held CNAME but no address.
+func (s *StackAsync) LookupIPFollowCNAME(txid uint16) (newTxid uint16, err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.dns.ResponseFlags()
-	if !ok {
-		return nil, false, errDNSNotDone
+	newTxid = s.newDNSTxid()
+	err = s.dns.LookupCanonicalRestart(txid, newTxid)
+	s.mu.Unlock()
+	if err != nil {
+		return 0, err
 	}
-	n, err := s.dns.ResponseAnswerLookup(s.addrbufnip[:], host)
-	if n == 0 && err == nil {
-		err = errDNSNoAns
-	}
-	return s.addrbufnip[:n], true, err
+	return newTxid, nil
+}
+
+// LookupIPPop removes the lookup txid, freeing it for another lookup, and reports on query(lookup) state.
+// ok is false if no such lookup is active. Every lookup started must be popped.
+func (s *StackAsync) LookupIPPop(txid uint16) (state dns.StateClientQuery, ok bool) {
+	s.mu.Lock()
+	state, ok = s.dns.LookupPop(txid)
+	s.mu.Unlock()
+	return state, ok
+}
+
+// LookupIPPeek checks on query txid returning the actual query(lookup) state.
+func (s *StackAsync) LookupIPPeek(txid uint16) (state dns.StateClientQuery, ok bool) {
+	s.mu.Lock()
+	state, ok = s.dns.LookupPeek(txid)
+	s.mu.Unlock()
+	return state, ok
+}
+
+// LookupIPResponse returns the [dns.Message] containing the response for query txid.
+// resp [dns.Message] is owned by the stack and only valid until the next Lookup method is called on txid.
+func (s *StackAsync) LookupIPResponse(txid uint16) (resp *dns.Message, flags dns.HeaderFlags, ok bool) {
+	s.mu.Lock()
+	resp, flags, ok = s.dns.LookupResponse(txid)
+	s.mu.Unlock()
+	return resp, flags, ok
+}
+
+// LookupIPResult reads addresses answers of lookup txid into dst and returns how many were written.
+// If answer is CNAME with no address, see [StackAsync.LookupIPFollowCNAME].
+func (s *StackAsync) LookupIPResult(txid uint16, dst []netip.Addr) (n int, state dns.StateClientQuery, err error) {
+	s.mu.Lock()
+	n, state, err = s.dns.LookupIPAnswers(txid, dst)
+	s.mu.Unlock()
+	return n, state, err
 }
 
 func (s *StackAsync) StartDHCPv4Request(request [4]byte) error {

@@ -6,6 +6,8 @@
 # Unignore all with extensions.
 !*.*
 !LICENSE
+# Go fuzz corpus files have no extension.
+!**/testdata/fuzz/**
 
 # Go workspaces.
 go.work
@@ -81,3 +83,6 @@ local
 
 # If running a python script.
 */__pycache__/*
+
+# memci targets
+!.github/workflows/memci.json

@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	"encoding/binary"
 	"io"
 	"log/slog"
 	"math"
@@ -15,8 +16,8 @@ const (
 	// retransmitMaxQueued sets maximum amount of retransmits to queue while receiving dupacks.
 	retransmitMaxQueued = 2
 	// maxChallengeRejects is the number of consecutive challenge ACKs sent without
-	// a successful Recv before aborting. Prevents infinite ACK ping-pong when both
-	// sides have diverged state (e.g. after packet mutation).
+	// a successful Recv before further rejects are dropped silently.
+	// Prevents infinite ACK ping-pong when both sides have diverged state (e.g. after packet mutation).
 	maxChallengeRejects = 8
 )
 
@@ -60,8 +61,6 @@ type ControlBlock struct {
 	//	2 - sequence numbers allowed for new reception
 	//	3 - future sequence numbers which are not yet allowed
 	rcv recvSpace
-	// When FlagRST is set in pending flags rstPtr will contain the sequence number of the RST segment to make it "believable" (See RFC9293)
-	rstPtr Value
 	logger
 
 	// pending is the queue of pending flags to be sent in the next 2 segments.
@@ -69,6 +68,8 @@ type ControlBlock struct {
 	// The second position of the queue is used for FIN segments.
 	pending [2]Flags
 	_state  State // leading underscore so field not suggested on top of exported State method when developing.
+	// _statePrev is the state before the last transition; connection [tracks if] reached SYN-RECEIVED as result of a passive OPEN or active OPEN (MUST-11)
+	_statePrev State
 
 	// challengeAcks counts consecutive challenge acks queued on receiving out of window segment.
 	// challengeAcks signedness indicates whether the challengeAck is pending being sent.
@@ -79,10 +80,15 @@ type ControlBlock struct {
 	dupack uint8
 	// nRetransmit counts number of retransmits sent since last UNA update.
 	nRetransmit uint8
+	// When FlagRST is set in pending flags rstPtr will contain the sequence number of the RST segment to make it "believable" (See RFC9293)
+	rstPtr Value
 }
 
 // State returns the current state of the TCP connection. See [State].
 func (tcb *ControlBlock) State() State { return tcb._state }
+
+// StatePrevious returns the state before last transition.
+func (tcb *ControlBlock) StatePrevious() State { return tcb._statePrev }
 
 // RecvNext returns the next sequence number expected to be received from remote.
 // This implementation will reject segments that are not the next expected sequence.
@@ -94,6 +100,12 @@ func (tcb *ControlBlock) RecvWindow() Size { return tcb.rcv.WND }
 
 // ISS returns the initial sequence number of the connection that was defined on a call to Open by user.
 func (tcb *ControlBlock) ISS() Value { return tcb.snd.ISS }
+
+// SendUNA returns snd.UNA, the oldest sequence number not yet acked by the remote.
+func (tcb *ControlBlock) SendUNA() Value { return tcb.snd.UNA }
+
+// SendNext returns snd.NXT, one past the highest sequence number sent.
+func (tcb *ControlBlock) SendNext() Value { return tcb.snd.NXT }
 
 // MaxInFlightData returns the maximum size of a segment that can be sent by taking into account
 // the send window size and the unacked data. Returns 0 before StateSynRcvd.
@@ -224,7 +236,7 @@ func (tcb *ControlBlock) Open(iss Value, wnd Size) (err error) {
 	switch {
 	case tcb._state != StateClosed && tcb._state != StateTimeWait:
 		err = errNeedClosedTCBToOpen
-	case wnd > math.MaxUint16:
+	case wnd > maxWindow:
 		err = errWindowTooLarge
 	}
 	if err != nil {
@@ -242,7 +254,7 @@ func (tcb *ControlBlock) prepareToHandshake(iss Value, wnd Size, newState State)
 	tcb.reset()
 	tcb.resetRcv(wnd, 0)
 	tcb.resetSnd(iss, 1)
-	tcb._state = newState
+	tcb.newState(newState)
 }
 
 // HasPending returns true if there is a pending control segment to send. Calls to Send will advance the pending queue.
@@ -254,17 +266,43 @@ func (tcb *ControlBlock) HasPending() bool {
 // retransmit strategy.
 func (tcb *ControlBlock) HasPendingRetransmit() bool {
 	// Force retransmit after 3 consecutive acks of UNA.
-	return tcb._state.TxDataOpen() && tcb.dupack >= retransmitAfterDupacks && tcb.nRetransmit <= tcb.dupack-retransmitAfterDupacks
+	return tcb._state.txQueuedDataOpen() && tcb.dupack >= retransmitAfterDupacks && tcb.nRetransmit <= tcb.dupack-retransmitAfterDupacks
 }
 
-// RetransmitAll rewinds snd.NXT back to snd.UNA so the next PendingSegment and
-// Send calls retransmit all unacknowledged data from the oldest sequence number
-// (go-back-N). It must be paired with ringTx.RetransmitFromUNA to rewind the
-// transmit buffer. Implements RFC 9293 §3.10.8 (RETRANSMISSION TIMEOUT).
-func (tcb *ControlBlock) RetransmitAll() {
-	tcb.snd.NXT = tcb.snd.UNA
-	tcb.dupack = 0
-	tcb.nRetransmit = 0
+// ZeroWindowProbe returns a segment carrying the next octet of new data, to send
+// when the peer's window is zero and nothing is outstanding (RFC 9293 §3.8.6.1).
+// The peer must acknowledge the octet, reporting its current window, so a lost
+// window update can no longer stall the connection. Once sent the octet is
+// outstanding and further probes are its retransmissions, which the caller must
+// drive with a retransmission timer. It reports false when no probe is due and
+// does not modify the ControlBlock.
+func (tcb *ControlBlock) ZeroWindowProbe() (_ Segment, ok bool) {
+	if tcb.snd.WND != 0 || tcb.snd.UNA != tcb.snd.NXT || !tcb._state.TxDataOpen() {
+		return Segment{}, false
+	}
+	return Segment{SEQ: tcb.snd.NXT, DATALEN: 1, ACK: tcb.rcv.NXT, WND: tcb.rcv.WND, Flags: FlagACK}, true
+}
+
+// PendingRetransmit returns a segment resending already-sent data at seq, with
+// at most payloadLen octets bounded by snd.NXT and snd.MSS. Sending it through
+// [ControlBlock.Send] leaves snd.NXT unchanged. It reports false when seq is
+// outside [snd.UNA, snd.NXT), the state cannot send data, or a control segment
+// or challenge ACK is due, which keeps priority. It does not modify the
+// ControlBlock. Implements RFC 9293 §3.10.8 (RETRANSMISSION TIMEOUT).
+func (tcb *ControlBlock) PendingRetransmit(seq Value, payloadLen int) (_ Segment, ok bool) {
+	if tcb.pending[0].HasAny(flagctl) || tcb.pendingChallengeAck() || !tcb._state.txQueuedDataOpen() {
+		return Segment{}, false
+	} else if seq.LessThan(tcb.snd.UNA) || !seq.LessThan(tcb.snd.NXT) {
+		return Segment{}, false
+	}
+	payloadLen = min(payloadLen, int(Sizeof(seq, tcb.snd.NXT)))
+	if tcb.snd.MSS > 0 {
+		payloadLen = min(payloadLen, int(tcb.snd.MSS))
+	}
+	if payloadLen <= 0 {
+		return Segment{}, false
+	}
+	return Segment{SEQ: seq, DATALEN: Size(payloadLen), ACK: tcb.rcv.NXT, WND: tcb.rcv.WND, Flags: FlagACK}, true
 }
 
 // PendingSegment calculates a suitable next segment to send from a payload length.
@@ -277,12 +315,12 @@ func (tcb *ControlBlock) PendingSegment(payloadLen int) (_ Segment, ok bool) {
 		return tcb.MakeChallengeACK(), true
 	} else if !pending.HasAny(flagctl) && tcb.HasPendingRetransmit() {
 		// Optimist Strategy: retransmit oldest data once.
+		payloadLen = min(payloadLen, int(Sizeof(tcb.snd.UNA, tcb.snd.NXT)))
 		return Segment{SEQ: tcb.snd.UNA, DATALEN: Size(payloadLen), ACK: tcb.rcv.NXT, WND: tcb.rcv.WND, Flags: FlagACK}, true
 	}
-	established := tcb._state == StateEstablished
-	canSendData := established || tcb._state == StateCloseWait
+	canSendData := tcb._state.txQueuedDataOpen()
 	if !canSendData {
-		payloadLen = 0 // Can't send data if not established or close-wait.
+		payloadLen = 0 // No send-buffer data may go out in this state.
 	}
 	if pending == 0 && payloadLen == 0 {
 		return Segment{}, false // No pending segment.
@@ -346,10 +384,20 @@ func (tcb *ControlBlock) Recv(seg Segment) (err error) {
 	}
 
 	// RFC 9293 §3.10.7.4: SYN on synchronized connection → challenge ACK.
-	if seg.Flags.HasAny(FlagSYN) && !tcb._state.IsPreestablished() {
-		tcb.triggerChallengeAckEmit()
-		tcb.pending[0] |= FlagACK
-		return errDropSegment
+	if seg.Flags.HasAny(FlagSYN) && !(tcb._state == StateSynSent || tcb._state == StateListen) {
+		// SYN-RCVD needs special treatment since we already rcvd SYN and processing another one could permanently desync control block.
+		// Only an active OPEN (came from SYN-SENT) can see the peer's SYN,ACK of Figure 7.
+		likelySimultaneous := tcb._state == StateSynRcvd && tcb._statePrev == StateSynSent &&
+			seg.SEQ == tcb.rcv.IRS && seg.DATALEN == 0 && seg.ACK == tcb.snd.NXT
+		if likelySimultaneous {
+			// Need extra check for simultaneous open connection, in which case we can omit challenge and treat SYNACK as ack to prevent desync.
+			// See RFC 9293 Figure 7. This will advance StateSynRcvd->StateEstablished
+			seg.Flags = FlagACK
+		} else {
+			tcb.triggerChallengeAckEmit()
+			tcb.pending[0] |= FlagACK
+			return errDropSegment
+		}
 	}
 
 	prevNxt := tcb.snd.NXT
@@ -369,14 +417,25 @@ func (tcb *ControlBlock) Recv(seg Segment) (err error) {
 		pending, err = tcb.rcvFinWait2(seg)
 	case StateCloseWait:
 	case StateLastAck:
-		if seg.Flags.HasAny(FlagACK) {
+		// RFC 9293 §3.10.7.4: close only once our FIN is acknowledged
+		// (seg.ACK == snd.NXT). An ACK covering earlier data but not the FIN
+		// must leave the connection in LAST-ACK.
+		if seg.Flags.HasAny(FlagACK) && seg.ACK == tcb.snd.NXT {
 			tcb.Abort()
 		}
 	case StateClosing:
 		// Thanks to @knieriem for finding and reporting this bug.
-		if seg.Flags.HasAny(FlagACK) {
-			tcb._state = StateTimeWait
+		// RFC 9293 §3.10.7.4: enter TIME-WAIT only once our FIN is acknowledged
+		// (seg.ACK == snd.NXT), not on any ACK.
+		if seg.Flags.HasAny(FlagACK) && seg.ACK == tcb.snd.NXT {
+			tcb.newState(StateTimeWait)
 		}
+	case StateTimeWait:
+		// RFC 9293 §3.10.7.4: an acceptable segment here is dropped without
+		// advancing the connection. A pure ACK must not be echoed (an ACK loop);
+		// a retransmitted FIN is out of window and already drew a challenge ACK
+		// during validation.
+		return errDropSegment
 	default:
 		panic("unexpected recv state:" + tcb._state.String())
 	}
@@ -399,6 +458,12 @@ func (tcb *ControlBlock) Recv(seg Segment) (err error) {
 	// (modular LessThan would otherwise return false for 0.LessThan(largeISS)).
 	// Within that, duplicate ACKs (non-advancing) may only open the window, never shrink it.
 	wlUnset := tcb.snd.WL1 == 0 && tcb.snd.WL2 == 0
+	// An ACK opening the window is a window update, not a duplicate ACK.
+	// TODO: RFC 5681 §2 requires a duplicate ACK to repeat the window of the
+	// last incoming ACK, which needs that window kept in a new field. Comparing
+	// against snd.WND, which only opens on such ACKs, also counts the first ACK
+	// shrinking the window.
+	prevWND := tcb.snd.WND
 	if wlUnset || tcb.snd.WL1.LessThan(seg.SEQ) || (tcb.snd.WL1 == seg.SEQ && tcb.snd.WL2.LessThanEq(seg.ACK)) {
 		if tcb.snd.UNA.LessThan(seg.ACK) || seg.WND > tcb.snd.WND {
 			tcb.snd.WND = seg.WND
@@ -408,7 +473,9 @@ func (tcb *ControlBlock) Recv(seg Segment) (err error) {
 	}
 
 	if seg.Flags.HasAny(FlagACK) && seg.ACK.LessThanEq(tcb.snd.NXT) {
-		if tcb.IncomingIsDupACK(seg.ACK) && tcb.State().TxDataOpen() && !seg.Flags.HasAny(flagctl) && tcb.dupack < tcb.nRetransmit+retransmitMaxQueued+retransmitMaxQueued {
+		// dupack saturates with nRetransmit, else a retransmit stays pending forever.
+		maxDupack := min(tcb.nRetransmit+retransmitMaxQueued+retransmitMaxQueued, 255-retransmitMaxQueued-retransmitAfterDupacks)
+		if tcb.IncomingIsDupACK(seg.ACK) && seg.DATALEN == 0 && seg.WND <= prevWND && tcb.State().txQueuedDataOpen() && !seg.Flags.HasAny(flagctl) && tcb.dupack < maxDupack {
 			// Duplicate ack. Don't advance dupack counter past scb.nRetransmit+retransmitAfterDupacks
 			tcb.dupack++
 		} else if tcb.snd.UNA.LessThan(seg.ACK) {
@@ -441,7 +508,6 @@ func (tcb *ControlBlock) Send(seg Segment) error {
 	}
 
 	hasFIN := seg.Flags.HasAny(FlagFIN)
-	hasACK := seg.Flags.HasAny(FlagACK)
 	var newPending Flags
 	switch tcb._state {
 	case StateClosed:
@@ -451,15 +517,16 @@ func (tcb *ControlBlock) Send(seg Segment) error {
 		}
 	case StateSynRcvd, StateEstablished:
 		if hasFIN {
-			tcb._state = StateFinWait1 // RFC 9293: 3.10.4 CLOSE call.
+			tcb.newState(StateFinWait1) // RFC 9293: 3.10.4 CLOSE call.
 		}
 	case StateClosing:
-		if hasACK {
-			tcb._state = StateTimeWait
-		}
+		// RFC 9293 §3.10.7.4: CLOSING leaves to TIME-WAIT only on receiving the
+		// ACK of our FIN (handled in Recv). Sending the ACK owed for the peer's
+		// FIN must not advance the state, or we would enter TIME-WAIT before our
+		// own FIN is acknowledged.
 	case StateCloseWait:
 		if hasFIN {
-			tcb._state = StateLastAck
+			tcb.newState(StateLastAck)
 		}
 		// No auto-queue of FIN on ACK: user must call Close() to initiate local FIN.
 	}
@@ -502,15 +569,18 @@ func (tcb *ControlBlock) validateOutgoingSegment(seg Segment) (err error) {
 	isFirst := tcb._state == StateClosed && seg.isFirstSYN()
 	checkSeq := !isFirst && !seg.Flags.HasAny(FlagRST)
 	seglast := seg.Last()
-	// Extra check for when send Window is zero and no data is being sent.
-	zeroWindowOK := tcb.snd.WND == 0 && seg.DATALEN == 0 && seg.SEQ == tcb.snd.NXT
+	// A zero send window still admits control segments and a one-octet probe.
+	zeroWindowOK := tcb.snd.WND == 0 && seg.DATALEN <= 1 && seg.SEQ == tcb.snd.NXT
 	outOfWindow := checkSeq && !seg.SEQ.InWindow(tcb.snd.NXT, tcb.snd.WND) &&
 		!zeroWindowOK
-	isRetransmit := checkSeq && seg.SEQ.InRange(tcb.snd.UNA, tcb.snd.NXT)
+	// A retransmission resends only sent data: one reaching past snd.NXT would
+	// send new data without advancing snd.NXT.
+	isRetransmit := checkSeq && seg.SEQ.InRange(tcb.snd.UNA, tcb.snd.NXT) &&
+		Add(seg.SEQ, seg.LEN()).LessThanEq(tcb.snd.NXT)
 	switch {
 	case tcb._state == StateClosed && !isFirst:
 		err = io.ErrClosedPipe
-	case seg.WND > math.MaxUint16:
+	case seg.WND > maxWindow:
 		err = errWindowTooLarge
 	case hasAck && seg.ACK != tcb.rcv.NXT:
 		err = errAckNotNext
@@ -522,10 +592,14 @@ func (tcb *ControlBlock) validateOutgoingSegment(seg Segment) (err error) {
 			err = errSeqNotInWindow
 		}
 
-	case seg.DATALEN > 0 && (tcb._state == StateFinWait1 || tcb._state == StateFinWait2):
-		err = errConnectionClosing // Case 1: No further SENDs from the user will be accepted by the TCP implementation.
+	case seg.DATALEN > 0 && tcb._state == StateFinWait2:
+		// FIN-WAIT-2 means our FIN was acknowledged, so no data below it can be
+		// unacknowledged and data here is a caller error. FIN-WAIT-1 is excluded:
+		// its FIN sits above data the peer may still be missing, which must go out
+		// for either side to make progress (RFC 9293 §3.10.8).
+		err = errConnectionClosing
 
-	case checkSeq && tcb.snd.WND == 0 && seg.DATALEN > 0 && seg.SEQ == tcb.snd.NXT:
+	case checkSeq && tcb.snd.WND == 0 && seg.DATALEN > 1 && seg.SEQ == tcb.snd.NXT:
 		err = errZeroWindow
 
 	case checkSeq && !seglast.InWindow(tcb.snd.NXT, tcb.snd.WND) && !zeroWindowOK && !isRetransmit:
@@ -540,8 +614,8 @@ func (tcb *ControlBlock) validateIncomingSegment(seg Segment) (err error) {
 	// Short circuit SEQ checks if SYN present in pre-established states only.
 	// In synchronized states SYN must pass normal SEQ validation (RFC 9293 §3.10.7.4).
 	preestablished := tcb._state.IsPreestablished()
-	// LISTEN has no receive window context; RFC 9293 §3.10.7.1 step 1: "no checking in LISTEN state."
-	checkSEQ := (!flags.HasAny(FlagSYN) || !preestablished) && tcb._state != StateListen
+	// LISTEN and SYN-SENT have no receive window context; RFC 9293 §3.10.7.1 step 1: "no checking in LISTEN state."
+	checkSEQ := (!flags.HasAny(FlagSYN) || !preestablished) && tcb._state != StateListen && tcb._state != StateSynSent
 	established := tcb._state == StateEstablished
 	acksOld := hasAck && !tcb.snd.UNA.LessThan(seg.ACK)
 	acksUnsentData := hasAck && !seg.ACK.LessThanEq(tcb.snd.NXT)
@@ -549,7 +623,7 @@ func (tcb *ControlBlock) validateIncomingSegment(seg Segment) (err error) {
 	zeroWindowOK := tcb.rcv.WND == 0 && seg.DATALEN == 0 && seg.SEQ == tcb.rcv.NXT
 	// See section 3.4 of RFC 9293 for more on these checks.
 	switch {
-	case seg.WND > math.MaxUint16:
+	case seg.WND > maxWindow:
 		err = errWindowOverflow
 	case tcb._state == StateClosed:
 		err = io.ErrClosedPipe
@@ -571,11 +645,16 @@ func (tcb *ControlBlock) validateIncomingSegment(seg Segment) (err error) {
 	if err != nil {
 		// RFC 9293 §3.4: If segment not acceptable, send ACK (unless RST).
 		switch err {
-		case errSeqNotInWindow, errLastNotInWindow, errRequireSequential, errZeroWindow:
+		case errZeroWindow:
+			if !flags.HasAny(FlagRST) {
+				tcb.pending[0] |= FlagACK
+			}
+		case errSeqNotInWindow, errLastNotInWindow, errRequireSequential:
 			if !flags.HasAny(FlagRST) {
 				if tcb.tooManyChallengeAcks() {
-					tcb.Abort()
-					return net.ErrClosed
+					// Throttle by suppressing challenge ack emission.
+					// A [tcp.Policy] can handle action in this case.
+					return err
 				}
 				tcb.triggerChallengeAckEmit()
 			}
@@ -600,9 +679,6 @@ func (tcb *ControlBlock) validateIncomingSegment(seg Segment) (err error) {
 
 	case established && acksUnsentData:
 		// ACK for data we haven't sent. Drop and send challenge ACK.
-		// Note: after Retransmit() rewinds snd.NXT, a cumulative ACK may exceed
-		// the rewound NXT. That case is handled by Handler.RecoveryACK, not here —
-		// NXT==UNA is ambiguous (also true when no data is in flight).
 		err = errDropSegment
 		tcb.pending[0] |= FlagACK // Send ACK for unsent data; |= preserves any pending FIN.
 		if isDebug {
@@ -653,7 +729,7 @@ func (tcb *ControlBlock) handleRST(seq Value) error {
 	case StateSynRcvd:
 		// RFC 9293 §3.5.3: SYN-RCVD (passive open) returns to LISTEN on RST.
 		tcb.pending[0] = 0
-		tcb._state = StateListen
+		tcb.newState(StateListen)
 		tcb.resetSnd(tcb.snd.ISS+tcb.rstJump(), tcb.snd.WND)
 		tcb.resetRcv(tcb.rcv.WND, 3_14159_2653^tcb.rcv.IRS)
 		return errDropSegment
@@ -672,12 +748,6 @@ func (tcb *ControlBlock) rstJump() Value {
 	return 100
 }
 
-// Retransmit resets snd.NXT back to snd.UNA, allowing the next PendingSegment
-// and Send calls to retransmit unacknowledged data. Must be paired with
-// ringTx.RetransmitFromUNA to rewind the transmit buffer.
-// Implements RFC 9293 §3.10.8 (RETRANSMISSION TIMEOUT).
-// func (tcb *ControlBlock) Retransmit() { tcb.snd.NXT = tcb.snd.UNA }
-
 // Abort sets ControlBlock state to Closed and resets all sequence numbers and pending flag.
 // No more data can be sent nor received after the connection is aborted until opened again.
 // An abort call prepares the connection for opening an active connection via a
@@ -687,9 +757,18 @@ func (tcb *ControlBlock) Abort() {
 	tcb.debug("tcb:abort")
 }
 
+// newState transitions to s, keeping the previous state unless s is the current one.
+func (tcb *ControlBlock) newState(s State) {
+	if s != tcb._state {
+		tcb._statePrev = tcb._state
+		tcb._state = s
+	}
+}
+
 func (tcb *ControlBlock) reset() {
 	*tcb = ControlBlock{
-		logger: tcb.logger,
+		logger:     tcb.logger,
+		_statePrev: tcb._state, // Reset is a transition to CLOSED.
 	}
 }
 
@@ -703,7 +782,7 @@ func (tcb *ControlBlock) Close() (err error) {
 	case StateClosed:
 		err = errConnNotExist
 	case StateCloseWait:
-		tcb._state = StateLastAck
+		tcb.newState(StateLastAck)
 		tcb.pending = [2]Flags{FlagFIN | FlagACK, 0}
 	case StateListen, StateSynSent:
 		// In Listen State there is no established connection.
@@ -733,7 +812,8 @@ func (tcb *ControlBlock) triggerChallengeAckSatisfied() {
 func (tcb *ControlBlock) triggerChallengeAckEmit() {
 	if tcb.challengeAcks >= 0 {
 		// Only increment challenge ack counter if last challenge ack already sent.
-		tcb.challengeAcks = -tcb.challengeAcks - 1
+		// Avoid reaching -128 as -(-128) overflows back to -128 causing permanent challenge ack pending state.
+		tcb.challengeAcks = -min(tcb.challengeAcks, math.MaxInt8-1) - 1
 	}
 }
 func (tcb *ControlBlock) triggerChallengeAckSent() {
@@ -750,4 +830,22 @@ func (tcb *ControlBlock) tooManyChallengeAcks() bool {
 	} else {
 		return tcb.challengeAcks < -maxChallengeRejects
 	}
+}
+
+// ISN generates an Initial Sequence Number(ISN) per RFC 6528:
+//
+//	ISN = M + F(localip, localport, remoteip, remoteport, secretkey)
+//
+// where M is nanotime, F is SipHash-2-4 keyed with generator's secret so the ISN
+// of one connection does not predict the ISN of another. addr buffers to ISN are only required to be of less than length 16.
+func ISN(key *[16]byte, nanotime int64, localAddr, remoteAddr []byte, localPort, remotePort uint16) Value {
+	// | localPort16 | remotePort16 | localAddr... | remoteAddr... |
+	var buf [4 + 16 + 16]byte
+	binary.BigEndian.PutUint16(buf[0:], localPort)
+	binary.BigEndian.PutUint16(buf[2:], remotePort)
+	n := 4 + copy(buf[4:20], localAddr)
+	n += copy(buf[n:], remoteAddr)
+	f := internal.SipHash24(key, buf[:n])
+	m := uint64(nanotime) >> 12 // 4.096µs ticks.
+	return Value(uint32(m) + uint32(f))
 }

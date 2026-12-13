@@ -10,9 +10,9 @@ package espradio
 #cgo CFLAGS: -DCONFIG_SOC_WIFI_NAN_SUPPORT=0
 #cgo CFLAGS: -DESPRADIO_PHY_PATCH_ROMFUNCS=0
 #cgo CFLAGS: -fno-short-enums
-#cgo LDFLAGS: -Lblobs/libs/esp32 -lcoexist -lcore -lmesh -lnet80211 -lespnow -lregulatory -lphy -lpp -lrtc -lwpa_supplicant
+#cgo LDFLAGS: -Lblobs/libs/esp32 -lcoexist -lcore -lmesh -lnet80211 -lespnow -lregulatory -lphy -lpp -lrtc -lwpa_supplicant -lbtdm_app
 
-#include "include.h"
+#include "espradio.h"
 */
 import "C"
 
@@ -52,6 +52,9 @@ const ticksPerSecond = 16_000_000
 // .bss), so it uses whatever space is left there.
 const arenaPoolSize = 48 * 1024
 
+// rxRingSize is the default RX ring size in frames.
+const rxRingSize = 6
+
 // Linker symbols bounding the dedicated arena region (remainder of DRAM1).
 //
 //go:extern _arena_start
@@ -72,6 +75,15 @@ func makeArenaPool(size int) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(&espradioArenaStart)), size)
 }
 
+// makeRxRing returns a slice over the .rxring region reserved in the linker
+// script, clamped to its size.
+func makeRxRing(size int) []byte {
+	if region := int(C.espradio_netif_rx_ring_static_size()); size > region {
+		size = region
+	}
+	return unsafe.Slice((*byte)(C.espradio_netif_rx_ring_static()), size)
+}
+
 // ESP32 (Xtensa): don't run the blob ISR from interrupt context — the deep
 // windowed call chains can overflow the interrupted goroutine's 8KB stack.
 // Just mask the level-triggered interrupt and wake the scheduler; schedOnce()
@@ -81,5 +93,33 @@ func wifiISRHandler(interrupt.Interrupt) {
 	C.espradio_ints_off(C.uint32_t(1 << wifiCPUInterrupt))
 	// Unthrottled deliberately: a real hardware event, and here it is the only
 	// thing that will run the blob ISR, since this handler does not.
+	kickSched()
+}
+
+// BT interrupt handlers
+
+// Free level 1 lines. These must agree with esp32/isr.c and bt_ble_esp32.c.
+// Line 12 is the WiFi line on this chip.
+const (
+	btCPUInt5 = 13 // RWBT + BT_BB → CPU interrupt 13
+	btCPUInt8 = 17 // RWBLE → CPU interrupt 17
+)
+
+func setupBTInterrupts() {
+	intr5 := interrupt.New(btCPUInt5, btISR5Handler)
+	intr5.Enable()
+	intr8 := interrupt.New(btCPUInt8, btISR8Handler)
+	intr8.Enable()
+}
+
+// These handlers must not run the blob ISR, because TinyGo dispatches the
+// interrupt on the stack of the goroutine that was interrupted.
+func btISR5Handler(interrupt.Interrupt) {
+	C.espradio_bt_isr_latch_5()
+	kickSched()
+}
+
+func btISR8Handler(interrupt.Interrupt) {
+	C.espradio_bt_isr_latch_8()
 	kickSched()
 }

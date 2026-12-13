@@ -18,58 +18,16 @@ import (
 	"unsafe"
 )
 
-const (
-	ESPNowAddressLength = C.ESP_NOW_ETH_ALEN
-	ESPNowKeyLength     = C.ESP_NOW_KEY_LEN
-	ESPNowMaxDataLength = C.ESP_NOW_MAX_DATA_LEN
+// The constants in espnow_api.go must match esp_now.h and esp_wifi_types_generic.h.
+var (
+	_ [0]struct{} = [ESPNowAddressLength - int(C.ESP_NOW_ETH_ALEN)]struct{}{}
+	_ [0]struct{} = [ESPNowKeyLength - int(C.ESP_NOW_KEY_LEN)]struct{}{}
+	_ [0]struct{} = [ESPNowMaxDataLength - int(C.ESP_NOW_MAX_DATA_LEN)]struct{}{}
+	_ [0]struct{} = [int(WiFiInterfaceSTA) - int(C.WIFI_IF_STA)]struct{}{}
+	_ [0]struct{} = [int(WiFiInterfaceAP) - int(C.WIFI_IF_AP)]struct{}{}
+	_ [0]struct{} = [int(ESPNowSendSuccess) - int(C.ESP_NOW_SEND_SUCCESS)]struct{}{}
+	_ [0]struct{} = [int(ESPNowSendFail) - int(C.ESP_NOW_SEND_FAIL)]struct{}{}
 )
-
-type WiFiInterface uint8
-
-const (
-	WiFiInterfaceSTA WiFiInterface = C.WIFI_IF_STA
-	WiFiInterfaceAP  WiFiInterface = C.WIFI_IF_AP
-)
-
-type ESPNowSendStatus uint8
-
-const (
-	ESPNowSendSuccess ESPNowSendStatus = C.ESP_NOW_SEND_SUCCESS
-	ESPNowSendFail    ESPNowSendStatus = C.ESP_NOW_SEND_FAIL
-)
-
-type ESPNowPeer struct {
-	Address [ESPNowAddressLength]byte
-	Key     [ESPNowKeyLength]byte
-	Channel uint8
-	If      WiFiInterface
-	Encrypt bool
-}
-
-type ESPNowPeerCount struct {
-	Total     int
-	Encrypted int
-}
-
-type ESPNowReceive struct {
-	SourceAddress      [ESPNowAddressLength]byte
-	DestinationAddress [ESPNowAddressLength]byte
-	RSSI               int8
-	Channel            uint8
-	SecondaryChannel   uint8
-	NoiseFloor         int8
-	Timestamp          uint32
-	Data               []byte
-}
-
-type ESPNowSendReport struct {
-	DestinationAddress [ESPNowAddressLength]byte
-	SourceAddress      [ESPNowAddressLength]byte
-	If                 WiFiInterface
-	Rate               uint32
-	TxStatus           ESPNowSendStatus
-	Status             ESPNowSendStatus
-}
 
 var (
 	espNowMu            sync.RWMutex
@@ -78,8 +36,7 @@ var (
 	activeManagedESPNow *ESPNow
 )
 
-// ESPNowInit initializes the ESP-NOW subsystem and registers callback trampolines.
-func ESPNowInit() error {
+func espNowInit() error {
 	if code := C.esp_now_init(); code != C.ESP_OK {
 		return makeError(code)
 	}
@@ -95,8 +52,7 @@ func ESPNowInit() error {
 	return nil
 }
 
-// ESPNowDeinit deinitializes ESP-NOW and unregisters any callback trampolines.
-func ESPNowDeinit() error {
+func espNowDeinit() error {
 	if code := C.esp_now_unregister_recv_cb(); code != C.ESP_OK {
 		return makeError(code)
 	}
@@ -109,8 +65,7 @@ func ESPNowDeinit() error {
 	return nil
 }
 
-// ESPNowVersion returns the underlying ESP-NOW version reported by the SDK.
-func ESPNowVersion() (uint32, error) {
+func espNowVersion() (uint32, error) {
 	var version C.uint32_t
 	if code := C.esp_now_get_version(&version); code != C.ESP_OK {
 		return 0, makeError(code)
@@ -118,27 +73,17 @@ func ESPNowVersion() (uint32, error) {
 	return uint32(version), nil
 }
 
-// ESPNowSetPrimaryMasterKey configures the 16-byte PMK used to encrypt LMKs.
-func ESPNowSetPrimaryMasterKey(key [ESPNowKeyLength]byte) error {
+func espNowSetPrimaryMasterKey(key [ESPNowKeyLength]byte) error {
 	return makeError(C.esp_now_set_pmk((*C.uint8_t)(unsafe.Pointer(&key[0]))))
 }
 
-// ESPNowSetReceiveHandler installs the Go callback for incoming ESP-NOW packets.
-func ESPNowSetReceiveHandler(handler func(ESPNowReceive)) {
-	espNowMu.Lock()
-	espNowRecvHandler = handler
-	espNowMu.Unlock()
+// espNowSendOnCore0 keeps the closure out of ESPNowSend, since its captured values are allocated.
+func espNowSendOnCore0(peer *[ESPNowAddressLength]byte, data []byte) (err error) {
+	onCore0(func() { err = espNowSend(peer, data) })
+	return
 }
 
-// ESPNowSetSendHandler installs the Go callback for ESP-NOW send completion reports.
-func ESPNowSetSendHandler(handler func(ESPNowSendReport)) {
-	espNowMu.Lock()
-	espNowSendHandler = handler
-	espNowMu.Unlock()
-}
-
-// ESPNowSend sends a packet to one peer, or to all peers when peer is nil.
-func ESPNowSend(peer *[ESPNowAddressLength]byte, data []byte) error {
+func espNowSend(peer *[ESPNowAddressLength]byte, data []byte) error {
 	var peerPtr *C.uint8_t
 	if peer != nil {
 		peerPtr = (*C.uint8_t)(unsafe.Pointer(&peer[0]))
@@ -150,25 +95,21 @@ func ESPNowSend(peer *[ESPNowAddressLength]byte, data []byte) error {
 	return makeError(C.esp_now_send(peerPtr, dataPtr, C.size_t(len(data))))
 }
 
-// ESPNowAddPeer adds a peer to the SDK-maintained peer table.
-func ESPNowAddPeer(peer ESPNowPeer) error {
+func espNowAddPeer(peer ESPNowPeer) error {
 	cpeer := cESPNowPeer(peer)
 	return makeError(C.esp_now_add_peer(&cpeer))
 }
 
-// ESPNowDeletePeer removes a peer from the SDK-maintained peer table.
-func ESPNowDeletePeer(addr [ESPNowAddressLength]byte) error {
+func espNowDeletePeer(addr [ESPNowAddressLength]byte) error {
 	return makeError(C.esp_now_del_peer((*C.uint8_t)(unsafe.Pointer(&addr[0]))))
 }
 
-// ESPNowModifyPeer updates an existing peer record.
-func ESPNowModifyPeer(peer ESPNowPeer) error {
+func espNowModifyPeer(peer ESPNowPeer) error {
 	cpeer := cESPNowPeer(peer)
 	return makeError(C.esp_now_mod_peer(&cpeer))
 }
 
-// ESPNowGetPeer looks up a peer by MAC address.
-func ESPNowGetPeer(addr [ESPNowAddressLength]byte) (ESPNowPeer, error) {
+func espNowGetPeer(addr [ESPNowAddressLength]byte) (ESPNowPeer, error) {
 	var cpeer C.esp_now_peer_info_t
 	if code := C.esp_now_get_peer((*C.uint8_t)(unsafe.Pointer(&addr[0])), &cpeer); code != C.ESP_OK {
 		return ESPNowPeer{}, makeError(code)
@@ -176,8 +117,7 @@ func ESPNowGetPeer(addr [ESPNowAddressLength]byte) (ESPNowPeer, error) {
 	return goESPNowPeer(cpeer), nil
 }
 
-// ESPNowFetchPeer fetches the next peer from the peer table.
-func ESPNowFetchPeer(fromHead bool) (ESPNowPeer, error) {
+func espNowFetchPeer(fromHead bool) (ESPNowPeer, error) {
 	var cpeer C.esp_now_peer_info_t
 	if code := C.espradio_esp_now_fetch_peer(C.int(boolToInt(fromHead)), &cpeer); code != C.ESP_OK {
 		return ESPNowPeer{}, makeError(code)
@@ -185,13 +125,11 @@ func ESPNowFetchPeer(fromHead bool) (ESPNowPeer, error) {
 	return goESPNowPeer(cpeer), nil
 }
 
-// ESPNowPeerExists reports whether a peer exists in the peer table.
-func ESPNowPeerExists(addr [ESPNowAddressLength]byte) bool {
+func espNowPeerExists(addr [ESPNowAddressLength]byte) bool {
 	return bool(C.esp_now_is_peer_exist((*C.uint8_t)(unsafe.Pointer(&addr[0]))))
 }
 
-// ESPNowGetPeerCount returns the total and encrypted peer counts.
-func ESPNowGetPeerCount() (ESPNowPeerCount, error) {
+func espNowGetPeerCount() (ESPNowPeerCount, error) {
 	var counts C.esp_now_peer_num_t
 	if code := C.esp_now_get_peer_num(&counts); code != C.ESP_OK {
 		return ESPNowPeerCount{}, makeError(code)
@@ -255,7 +193,7 @@ func espradio_on_esp_now_recv(srcAddr, destAddr *C.uint8_t, rssi C.int, channel,
 		Timestamp:          uint32(timestamp),
 	}
 	if data != nil && dataLen > 0 {
-		event.Data = C.GoBytes(unsafe.Pointer(data), dataLen)
+		event.Data = unsafe.Slice((*byte)(unsafe.Pointer(data)), int(dataLen))
 	}
 	if handler != nil {
 		handler(event)
@@ -289,4 +227,13 @@ func espradio_on_esp_now_send(destAddr, srcAddr *C.uint8_t, ifidx C.wifi_interfa
 	if manager != nil {
 		manager.handleSend(report)
 	}
+}
+
+func currentESPNowMAC(iface WiFiInterface) (ESPNowAddr, error) {
+	var mac ESPNowAddr
+	code := C.esp_wifi_get_mac(C.wifi_interface_t(iface), (*C.uint8_t)(unsafe.Pointer(&mac[0])))
+	if code != C.ESP_OK {
+		return ESPNowAddr{}, makeError(code)
+	}
+	return mac, nil
 }

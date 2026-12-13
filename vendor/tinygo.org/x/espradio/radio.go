@@ -10,6 +10,8 @@ package espradio
 #cgo CFLAGS: -fno-short-enums
 
 #include "espradio.h"
+
+extern esp_err_t esp_wifi_disconnect_internal(void);
 */
 import "C"
 import (
@@ -23,91 +25,30 @@ import (
 	"unsafe"
 )
 
-// ─── Types ───────────────────────────────────────────────────────────────────
-
-type LogLevel uint8
-
-const (
-	LogLevelNone    = C.WIFI_LOG_NONE
-	LogLevelError   = C.WIFI_LOG_ERROR
-	LogLevelWarning = C.WIFI_LOG_WARNING
-	LogLevelInfo    = C.WIFI_LOG_INFO
-	LogLevelDebug   = C.WIFI_LOG_DEBUG
-	LogLevelVerbose = C.WIFI_LOG_VERBOSE
+// The LogLevel values in wifi.go must match wifi_log_level_t in esp_private/wifi.h.
+var (
+	_ [0]struct{} = [int(LogLevelNone) - int(C.WIFI_LOG_NONE)]struct{}{}
+	_ [0]struct{} = [int(LogLevelError) - int(C.WIFI_LOG_ERROR)]struct{}{}
+	_ [0]struct{} = [int(LogLevelWarning) - int(C.WIFI_LOG_WARNING)]struct{}{}
+	_ [0]struct{} = [int(LogLevelInfo) - int(C.WIFI_LOG_INFO)]struct{}{}
+	_ [0]struct{} = [int(LogLevelDebug) - int(C.WIFI_LOG_DEBUG)]struct{}{}
+	_ [0]struct{} = [int(LogLevelVerbose) - int(C.WIFI_LOG_VERBOSE)]struct{}{}
 )
-
-func (l LogLevel) String() string {
-	switch l {
-	case LogLevelNone:
-		return "NONE"
-	case LogLevelError:
-		return "ERROR"
-	case LogLevelWarning:
-		return "WARN"
-	case LogLevelInfo:
-		return "INFO"
-	case LogLevelDebug:
-		return "DEBUG"
-	case LogLevelVerbose:
-		return "VERBOSE"
-	default:
-		return "?"
-	}
-}
-
-// Config configures the radio and its driver.
-type Config struct {
-	Logging LogLevel
-	// ArenaPoolSize overrides the default per-target arena pool size (bytes).
-	// Zero means use the target default.
-	ArenaPoolSize int
-}
-
-// AccessPoint represents a Wi-Fi access point discovered during scanning.
-type AccessPoint struct {
-	SSID string
-	RSSI int
-}
-
-// STAConfig configures station mode connection parameters.
-type STAConfig struct {
-	SSID     string
-	Password string
-}
-
-// ConnectResult represents the result of a connection attempt.
-type ConnectResult struct {
-	Connected bool
-	SSID      string
-	Channel   uint8
-	Reason    uint8
-}
-
-// APConfig configures soft-AP mode parameters.
-type APConfig struct {
-	SSID     string
-	Password string
-	Channel  uint8
-	AuthOpen bool
-}
 
 // ─── Enable ──────────────────────────────────────────────────────────────────
 
 const schedTickerMs = 5
 
-var isrKick chan struct{}
+var schedStarted bool
 
 func startSchedTicker() {
-	isrKick = make(chan struct{}, 1)
+	schedStarted = true
+	initKick()
 	schedPassesStart = time.Now()
 	go func() {
-		ticker := time.NewTicker(schedTickerMs * time.Millisecond)
-		defer ticker.Stop()
+		pinCore0()
 		for {
-			select {
-			case <-ticker.C:
-			case <-isrKick:
-			}
+			waitSchedKick()
 			schedOnce()
 			runtime.Gosched()
 		}
@@ -359,18 +300,12 @@ func espradio_pump_sched_once() {
 	pumpSched()
 }
 
-// kickSched wakes the scheduler goroutine immediately.
+// kickSched wakes the scheduler goroutine immediately. It is in core0_*.go.
 //
 // Use this only for a real hardware event, which must be serviced now.  Every
-// other caller should use kickSchedThrottled: the ticker is woken by the kick
-// channel, so an unthrottled kick on a path the blob takes thousands of times a
+// other caller should use kickSchedThrottled: the ticker is woken by the kick,
+// so an unthrottled kick on a path the blob takes thousands of times a
 // second replaces the 5 ms tick entirely.
-func kickSched() {
-	select {
-	case isrKick <- struct{}{}:
-	default:
-	}
-}
 
 // Kick throttling.
 //
@@ -476,8 +411,10 @@ func kickSchedThrottled() {
 // be collected.  One large pool kept alive by this global is safe.
 var arenaPool []byte
 
-// ArenaStats returns the current arena usage and capacity in bytes.
-func ArenaStats() (used, capacity uint32) {
+// rxRing keeps the RX ring backing memory reachable from Go.
+var rxRing []byte
+
+func arenaStats() (used, capacity uint32) {
 	var u, c C.uint32_t
 	C.espradio_arena_stats(&u, &c)
 	return uint32(u), uint32(c)
@@ -509,14 +446,6 @@ const (
 
 var wifiEnabled uint32
 
-// ErrAlreadyEnabled is returned by Enable when the radio is already enabled.
-var ErrAlreadyEnabled = errors.New("espradio: radio already enabled")
-
-// ErrEnableFailed is returned by Enable when an earlier call to it failed.  That
-// failure is not recoverable in software: the driver has no teardown path, so the
-// device has to be reset before the radio can be brought up again.
-var ErrEnableFailed = errors.New("espradio: earlier Enable failed, reset required")
-
 // enableFailed marks the Enable state terminal on the way out.  Every error
 // return in Enable goes through it, so a caller that retries gets
 // ErrEnableFailed rather than the misleading ErrAlreadyEnabled.  A package-level
@@ -527,12 +456,7 @@ func enableFailed(err error) error {
 	return err
 }
 
-// Enable and configure the radio for WiFi.
-//
-// Enable is not idempotent and returns ErrAlreadyEnabled on a second call.  If an
-// earlier call failed, every later one returns ErrEnableFailed: a partially
-// initialised radio cannot be unwound, so the device must be reset.
-func Enable(config Config) error {
+func enable(config Config) error {
 	if !atomic.CompareAndSwapUint32(&wifiEnabled, wifiStateOff, wifiStateOn) {
 		if atomic.LoadUint32(&wifiEnabled) == wifiStateFailed {
 			return ErrEnableFailed
@@ -558,7 +482,16 @@ func Enable(config Config) error {
 		C.espradio_arena_init((*C.uint8_t)(unsafe.Pointer(&arenaPool[0])), C.size_t(len(arenaPool)))
 	}
 
-	if isrKick == nil {
+	if rxRing == nil {
+		frames := rxRingSize
+		if config.RxRingSize > 0 {
+			frames = config.RxRingSize
+		}
+		rxRing = makeRxRing(max(frames, 2) * int(C.espradio_netif_rx_slot_size()))
+		C.espradio_netif_rx_ring_init(unsafe.Pointer(&rxRing[0]), C.size_t(len(rxRing)))
+	}
+
+	if !schedStarted {
 		startSchedTicker()
 	}
 	time.Sleep(schedTickerMs * time.Millisecond)
@@ -577,6 +510,7 @@ func Enable(config Config) error {
 
 	C.espradio_event_register_default_cb()
 	C.espradio_set_blob_log_level(C.uint32_t(config.Logging))
+	maxTxPower = config.MaxTxPower
 
 	mask := interrupt.Disable()
 	C.espradio_hal_init_clocks_go()
@@ -592,18 +526,10 @@ func Enable(config Config) error {
 	schedOnce()
 	C.espradio_netif_init_netstack_cb()
 
-	// set default transmit level of 20 dBm (100 mW) for ESP32.
-	C.esp_wifi_set_max_tx_power(C.int8_t(20))
-
 	return nil
 }
 
-// Start starts the Wi-Fi driver and connects to the AP if in station mode.
-// Blocks until the driver is ready.  Start is separate from Enable to allow
-// configuration (e.g. country code) before starting, and to allow scanning without
-// starting the driver.  Start calls schedOnce in a loop to let the blob process
-// its internal startup sequence (posting events, etc.) before Start returns.
-func Start() error {
+func start() error {
 	var mode C.wifi_mode_t
 	if code := C.esp_wifi_get_mode(&mode); code != C.ESP_OK {
 		return makeError(code)
@@ -631,7 +557,7 @@ func Start() error {
 	// our_tx_eb, …) get initialised, then snapshot them.
 	postWiFiStart()
 
-	return nil
+	return applyMaxTxPower()
 }
 
 // postWiFiStart disables modem-sleep and pumps the scheduler so ppTask
@@ -661,161 +587,39 @@ func postWiFiStart() {
 		startReadyAfterPass = readyNeverSentinel
 	}
 	C.espradio_save_rom_ptrs()
+	atomic.StoreUint32(&wifiStarted, 1)
+	C.espradio_netif_set_tx_enabled(1)
 }
 
-// DebugISRCount returns the number of WiFi ISR invocations (for debugging).
-func DebugISRCount() uint32 {
+func stop() error {
+	if atomic.LoadUint32(&wifiStarted) == 0 {
+		return nil
+	}
+
+	C.espradio_netif_set_tx_enabled(0)
+	start := timeUsNow()
+	for C.espradio_netif_tx_busy() != 0 {
+		if !safeGosched() || timeUsNow()-start >= stopTxQuiesceUs {
+			C.espradio_netif_set_tx_enabled(1)
+			return makeError(C.ESP_ERR_TIMEOUT)
+		}
+	}
+
+	if code := C.esp_wifi_stop(); code != C.ESP_OK {
+		C.espradio_netif_set_tx_enabled(1)
+		return makeError(code)
+	}
+
+	C.espradio_netif_set_connected(0)
+	atomic.StoreUint32(&wifiStarted, 0)
+	return nil
+}
+
+func debugISRCount() uint32 {
 	return uint32(C.espradio_get_wifi_isr_count())
 }
 
-// Stats is a snapshot of the driver's internal counters.
-//
-// Most of these count something being silently discarded, so a non-zero value is
-// the only evidence that it happened.  A counter that stays zero is evidence
-// too: it can refute the reason it was added, which is the point.
-type Stats struct {
-	// Scheduler.
-	WiFiISRCount     uint32 // blob WiFi ISR invocations
-	SchedReentries   uint32 // schedOnce entered while another pass was in flight
-	EventCapHits     uint32 // event-loop drain used its whole budget
-	TimerCapHits     uint32 // ets_timer drain used its whole budget
-	ESPTimerCapHits  uint32 // esp_timer drain used its whole budget
-	YieldsSuppressed uint32 // safeGosched returned without yielding
-	// IntsOffNesting is wifiIntsOff as of this read.  Non-zero while the radio
-	// is idle means a blob critical section leaked.
-	IntsOffNesting uint32
-
-	// SchedPasses is completed schedOnce passes, and SchedPassesPerSec that count
-	// over elapsed time.  The nominal rate is 200 Hz; anything far above means the
-	// kickSched path is driving the ticker rather than the 5 ms timer.
-	SchedPasses       uint32
-	SchedPassesPerSec uint32
-
-	// Yield-driven scheduler wakes delivered and suppressed by the throttle, and
-	// the interval in force.  A large suppressed count against a modest
-	// SchedPassesPerSec is the throttle working.
-	KicksDelivered  uint32
-	KicksSuppressed uint32
-	KickThrottleUs  uint32
-
-	// HWISRCount is real hardware WiFi interrupts, and HWISRPerSec that over
-	// elapsed time.  Distinct from WiFiISRCount, which counts invocations of the
-	// blob ISR and so tracks scheduler passes on S3 and ESP32.
-	//
-	// A rate near SchedPassesPerSec on an idle radio means the interrupt is
-	// re-firing because something it is routed to is still asserting: the handler
-	// masks the line, the pass unmasks it, and a level-triggered source that
-	// nothing acked fires again at once.
-	HWISRCount  uint32
-	HWISRPerSec uint32
-
-	// WiFiISRSlots is the bitmask of ISR slots the blob registered, and
-	// WiFiISRHandlerCalls the total blob handler invocations.  The prewiring
-	// points several peripheral sources at one CPU interrupt, so fewer registered
-	// slots than routed sources means some source has no handler to ack it.
-	WiFiISRSlots        uint32
-	WiFiISRHandlerCalls uint32
-
-	// UnmaskIntervalUs is the minimum spacing between re-enables of the WiFi CPU
-	// interrupt, and UnmaskSuppressed how many passes ended without re-enabling
-	// it.  Zero interval means no limit; the ESP32-C3 reports zero because it does
-	// not need one.
-	UnmaskIntervalUs uint32
-	UnmaskSuppressed uint32
-
-	// WiFiISRInstalled is the bitmask of slots that actually hold a handler.
-	// Handlers arrive via ets_isr_attach, which writes only the handler table,
-	// while WiFiISRSlots is written only by set_intr -- and the dispatcher
-	// iterates WiFiISRSlots.  So a bit set here but not there is a handler that
-	// exists and is never called, leaving its source unacked.
-	WiFiISRInstalled uint32
-
-	// Bring-up pumps.  StartReadyAfterPass and ConnectReadyAfterPass are the pass
-	// on which the blob's ROM pointers became fully valid; 0 means the pump never
-	// ran, readyNeverSentinel that it ran and they never did.
-	StartReadyAfterPass   uint32
-	ConnectReadyAfterPass uint32
-
-	// RomPtrsSavedUnready counts save calls that could not latch every pointer.
-	// RomPtrsMissing is which ones are still unlatched, as ROM_PTR_* bits:
-	// 1 pTxRx, 2 our_tx_eb, 4 our_wait_eb, 8 lmacConfMib_ptr, 16 g_osi_funcs_p.
-	RomPtrsSavedUnready uint32
-	RomPtrsMissing      uint32
-
-	// Queues and the ISR ring.
-	ISRRingDrops    uint32 // ISR could not push: ring full
-	ISRRingSendFail uint32 // drained item dropped: destination queue full
-	QueueSendFull   uint32 // any queue send rejected because the queue was full
-
-	// RX path.
-	RxCallbacks uint32 // frames handed over by the blob
-	RxDrops     uint32 // frames dropped because the RX ring was full
-	RxOversize  uint32 // frames dropped because they exceeded the read buffer
-	// RxIngressErrors counts frames the upper stack declined.  Expected to be
-	// non-zero in normal operation: unhandled protocols land here.
-	RxIngressErrors uint32
-
-	// TX path.
-	TxAttempts     uint32 // frames handed to esp_wifi_internal_tx
-	TxFailNoMem    uint32 // rejected with ESP_ERR_NO_MEM (blob TX buffers gone)
-	TxFailOther    uint32 // rejected for any other reason
-	TxNotConnected uint32 // refused before the blob: STA not associated
-	// TxDoneCB counts TX-done callbacks, i.e. buffers the blob released.  It is
-	// not a per-frame acknowledgement: it also fires for frames the blob sends on
-	// its own, so it runs well ahead of TxAttempts.
-	TxDoneCB    uint32
-	TxRetries   uint32 // NO_MEM rejections retried rather than dropped
-	TxBusyWaits uint32 // senders that waited for another sender to finish
-
-	// Arena.  Shared by WiFi and the BT controller.
-	AllocCount    uint32 // tracked allocations
-	FreeCount     uint32 // tracked frees
-	ArenaUsed     uint32 // bytes
-	ArenaCapacity uint32 // bytes
-}
-
-// Print writes the counters with println, one group per line.  Uses println
-// rather than fmt to keep it usable from size-constrained builds, matching the
-// C-side dump helpers.
-func (s Stats) Print() {
-	println("espradio sched: isr", s.WiFiISRCount,
-		"reentry", s.SchedReentries,
-		"caphits ev/tmr/esptmr", s.EventCapHits, s.TimerCapHits, s.ESPTimerCapHits,
-		"yieldsupp", s.YieldsSuppressed,
-		"intsoff", s.IntsOffNesting)
-	println("espradio passes:", s.SchedPasses, "rate/s", s.SchedPassesPerSec,
-		"(nominal 200)")
-	println("espradio kicks: sent", s.KicksDelivered,
-		"suppressed", s.KicksSuppressed,
-		"throttle_us", s.KickThrottleUs)
-	println("espradio hwisr:", s.HWISRCount, "rate/s", s.HWISRPerSec,
-		"slots", s.WiFiISRSlots, "installed", s.WiFiISRInstalled,
-		"handlercalls", s.WiFiISRHandlerCalls)
-	println("espradio unmask: interval_us", s.UnmaskIntervalUs,
-		"suppressed", s.UnmaskSuppressed)
-	println("espradio bringup: startready", s.StartReadyAfterPass,
-		"connectready", s.ConnectReadyAfterPass,
-		"savedunready", s.RomPtrsSavedUnready,
-		"missing", s.RomPtrsMissing)
-	println("espradio queue: isrdrop", s.ISRRingDrops,
-		"isrsendfail", s.ISRRingSendFail,
-		"queuefull", s.QueueSendFull)
-	println("espradio rx: cb", s.RxCallbacks, "drop", s.RxDrops,
-		"oversize", s.RxOversize, "ingresserr", s.RxIngressErrors)
-	println("espradio tx: try", s.TxAttempts,
-		"nomem", s.TxFailNoMem,
-		"other", s.TxFailOther,
-		"notconn", s.TxNotConnected,
-		"done", s.TxDoneCB,
-		"retry", s.TxRetries,
-		"busywait", s.TxBusyWaits)
-	println("espradio mem: alloc", s.AllocCount,
-		"free", s.FreeCount,
-		"used", s.ArenaUsed, "of", s.ArenaCapacity)
-}
-
-// ReadStats fills s with a snapshot of the driver's internal counters.
-func ReadStats(s *Stats) {
+func readStats(s *Stats) {
 	s.WiFiISRCount = uint32(C.espradio_get_wifi_isr_count())
 	s.SchedReentries = atomic.LoadUint32(&schedReentries)
 	s.EventCapHits = atomic.LoadUint32(&schedEventCapHits)
@@ -855,7 +659,6 @@ func ReadStats(s *Stats) {
 	s.RxCallbacks = uint32(C.espradio_netif_rx_cb_count())
 	s.RxDrops = uint32(C.espradio_netif_rx_cb_drop())
 	s.RxOversize = uint32(C.espradio_netif_rx_oversize())
-	s.RxIngressErrors = atomic.LoadUint32(&rxIngressErrors)
 
 	var attempts, failNoMem, failOther, notConnected, txDone, retries, busyWaits C.uint32_t
 	C.espradio_netif_tx_stats(&attempts, &failNoMem, &failOther, &notConnected,
@@ -872,7 +675,7 @@ func ReadStats(s *Stats) {
 	C.espradio_alloc_stats(&allocs, &frees)
 	s.AllocCount = uint32(allocs)
 	s.FreeCount = uint32(frees)
-	s.ArenaUsed, s.ArenaCapacity = ArenaStats()
+	s.ArenaUsed, s.ArenaCapacity = arenaStats()
 }
 
 // Scan tuning.  All three were unnamed literals; none has a recorded derivation.
@@ -884,8 +687,7 @@ const (
 	scanPassiveMs   = 500
 )
 
-// Scan performs a single Wi-Fi scan pass and returns the list of discovered access points.
-func Scan() ([]AccessPoint, error) {
+func scan() ([]AccessPoint, error) {
 	C.espradio_ensure_osi_ptr()
 	C.esp_wifi_set_ps(C.WIFI_PS_NONE)
 	C.espradio_set_country_eu_manual()
@@ -955,18 +757,30 @@ func Scan() ([]AccessPoint, error) {
 var (
 	connectMu     sync.Mutex
 	connectResult chan ConnectResult
+	staLinkUp     bool
+	wifiStarted   uint32
 )
 
-// Connect configures STA credentials and initiates association.
-// Blocks until CONNECTED, DISCONNECTED or timeout.
-func Connect(cfg STAConfig) error {
+// stringData passes string bytes to C without a copy. The C side copies them
+// by length, so no NUL and no C allocation is needed.
+func stringData(s string) *C.char {
+	return (*C.char)(unsafe.Pointer(unsafe.StringData(s)))
+}
+
+func connect(cfg STAConfig) error {
 	connectMu.Lock()
 	connectResult = make(chan ConnectResult, 1)
+	staLinkUp = false
 	connectMu.Unlock()
+	defer func() {
+		connectMu.Lock()
+		connectResult = nil
+		connectMu.Unlock()
+	}()
 
 	code := C.espradio_sta_set_config(
-		C.CString(cfg.SSID), C.int(len(cfg.SSID)),
-		C.CString(cfg.Password), C.int(len(cfg.Password)),
+		stringData(cfg.SSID), C.int(len(cfg.SSID)),
+		stringData(cfg.Password), C.int(len(cfg.Password)),
 	)
 	if code != C.ESP_OK {
 		return makeError(code)
@@ -994,10 +808,19 @@ func Connect(cfg STAConfig) error {
 			if connectReadyAfterPass == 0 {
 				connectReadyAfterPass = readyNeverSentinel
 			}
+			connectMu.Lock()
+			staLinkUp = true
+			connectMu.Unlock()
 			return nil
 		}
 		return makeError(C.esp_err_t(res.Reason))
 	case <-time.After(15 * time.Second):
+		// Disconnect does not stop an attempt in progress, so wait for it to end.
+		C.esp_wifi_disconnect_internal()
+		select {
+		case <-connectResult:
+		case <-time.After(15 * time.Second):
+		}
 		return makeError(C.ESP_ERR_TIMEOUT)
 	}
 }
@@ -1013,37 +836,67 @@ func espradio_on_wifi_event(eventID int32, data unsafe.Pointer) {
 			ssidLen = 32
 		}
 		ssid := C.GoBytes(unsafe.Pointer(&ev.ssid[0]), C.int(ssidLen))
-		connectMu.Lock()
-		ch := connectResult
-		connectMu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- ConnectResult{Connected: true, SSID: string(ssid), Channel: uint8(ev.channel)}:
-			default:
-			}
-		}
+		reportConnect(ConnectResult{Connected: true, SSID: string(ssid), Channel: uint8(ev.channel)})
 
 	case C.WIFI_EVENT_STA_DISCONNECTED:
 		C.espradio_netif_set_connected(0)
 		ev := (*C.wifi_event_sta_disconnected_t)(data)
-		connectMu.Lock()
-		ch := connectResult
-		connectMu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- ConnectResult{Connected: false, Reason: uint8(ev.reason)}:
-			default:
-			}
-		}
+		reportConnect(ConnectResult{Connected: false, Reason: uint8(ev.reason)})
+
+	case C.WIFI_EVENT_STA_STOP:
+		C.espradio_netif_set_connected(0)
 
 	case C.WIFI_EVENT_STA_START:
 	}
 }
 
+// reportConnect sends res to an active Connect call. Otherwise it sends link
+// up or down changes to the link notify callback.
+func reportConnect(res ConnectResult) {
+	connectMu.Lock()
+	ch := connectResult
+	if ch == nil {
+		if staLinkUp == res.Connected {
+			connectMu.Unlock()
+			return
+		}
+		staLinkUp = res.Connected
+		ch = linkEvents
+	}
+	connectMu.Unlock()
+	select {
+	case ch <- res:
+	default:
+	}
+}
+
+func disconnect() error {
+	if code := C.esp_wifi_disconnect_internal(); code != C.ESP_OK {
+		return makeError(code)
+	}
+	return nil
+}
+
+func rssi() (int, error) {
+	if C.espradio_netif_connected() == 0 {
+		return 0, ErrNotConnected
+	}
+	var rssi C.int
+	if code := C.esp_wifi_sta_get_rssi(&rssi); code != C.ESP_OK {
+		return 0, makeError(code)
+	}
+	return int(rssi), nil
+}
+
+var (
+	linkMu       sync.Mutex
+	linkNotifyCb func(connected bool)
+	linkEvents   chan ConnectResult
+)
+
 // ─── Soft-AP ─────────────────────────────────────────────────────────────────
 
-// StartAP starts the radio in soft-AP mode with the given configuration.
-func StartAP(cfg APConfig) error {
+func startAP(cfg APConfig) error {
 	if code := C.esp_wifi_set_mode(C.WIFI_MODE_AP); code != C.ESP_OK {
 		return makeError(code)
 	}
@@ -1053,8 +906,8 @@ func StartAP(cfg APConfig) error {
 		ssid = "espradio-ap"
 	}
 	code := C.espradio_ap_set_config(
-		C.CString(ssid), C.int(len(ssid)),
-		C.CString(cfg.Password), C.int(len(cfg.Password)),
+		stringData(ssid), C.int(len(ssid)),
+		stringData(cfg.Password), C.int(len(cfg.Password)),
 		C.uint8_t(cfg.Channel), C.int(boolToInt(cfg.AuthOpen)),
 	)
 	if code != C.ESP_OK {
@@ -1068,12 +921,37 @@ func StartAP(cfg APConfig) error {
 	// Same post-start sequence as Start().
 	postWiFiStart()
 
+	return applyMaxTxPower()
+}
+
+var maxTxPower int8
+
+func setMaxTxPower(power int8) error {
+	if code := C.esp_wifi_set_max_tx_power(C.int8_t(power)); code != C.ESP_OK {
+		return makeError(code)
+	}
+	maxTxPower = power
 	return nil
+}
+
+func getMaxTxPower() (int8, error) {
+	var power C.int8_t
+	if code := C.esp_wifi_get_max_tx_power(&power); code != C.ESP_OK {
+		return 0, makeError(code)
+	}
+	return int8(power), nil
+}
+
+func applyMaxTxPower() error {
+	if maxTxPower == 0 {
+		return nil
+	}
+	return SetMaxTxPower(maxTxPower)
 }
 
 // ─── RF diagnostics ─────────────────────────────────────────────────────────
 
-func SniffCountOnChannel(channel uint8, duration time.Duration) (uint32, error) {
+func sniffCountOnChannel(channel uint8, duration time.Duration) (uint32, error) {
 	if duration <= 0 {
 		duration = 1500 * time.Millisecond
 	}
@@ -1088,10 +966,61 @@ func SniffCountOnChannel(channel uint8, duration time.Duration) (uint32, error) 
 	return packets, nil
 }
 
+func setChannel(channel uint8) error {
+	if code := C.espradio_set_channel(C.uint8_t(channel)); code != C.ESP_OK {
+		return makeError(code)
+	}
+	return nil
+}
+
+func beginMonitor(channel uint8) error {
+	if code := C.espradio_sniff_begin(C.uint8_t(channel)); code != C.ESP_OK {
+		return makeError(code)
+	}
+	return nil
+}
+
+func endMonitor() error {
+	if code := C.espradio_sniff_end(); code != C.ESP_OK {
+		return makeError(code)
+	}
+	return nil
+}
+
+func startRawTXTracking() error {
+	if code := C.espradio_raw_tx_track(); code != C.ESP_OK {
+		return makeError(code)
+	}
+	return nil
+}
+
+func rawFramesSent() uint32 {
+	return uint32(C.espradio_raw_frames_sent())
+}
+
+func rawFramesFailed() uint32 {
+	return uint32(C.espradio_raw_frames_failed())
+}
+
+func sendRawFrame(frame []byte, driverSeq bool) error {
+	if len(frame) < 24 || len(frame) > 1500 {
+		return errors.New("espradio: frame length must be 24 to 1500 bytes")
+	}
+	code := C.espradio_send_raw_frame(unsafe.Pointer(&frame[0]), C.int(len(frame)), C.int(boolToInt(driverSeq)))
+	if code != C.ESP_OK {
+		return makeError(code)
+	}
+	return nil
+}
+
 // ─── Tasks / timers / ISR ────────────────────────────────────────────────────
 
 func millisecondsToTicks(ms uint32) uint32 {
 	return ms * (ticksPerSecond / 1000)
+}
+
+func ticksToMicroseconds(ticks uint32) uint64 {
+	return uint64(ticks) * 1_000_000 / ticksPerSecond
 }
 
 //export espradio_panic
@@ -1111,9 +1040,11 @@ func espradio_run_task(task_func, param unsafe.Pointer)
 func espradio_task_create_pinned_to_core(task_func unsafe.Pointer, name *C.char, stack_depth uint32, param unsafe.Pointer, prio uint32, task_handle *unsafe.Pointer, core_id uint32) int32 {
 	var ready uint32
 	go func() {
+		pinCore0()
 		*task_handle = tinygo_task_current()
 		atomic.StoreUint32(&ready, 1)
 		espradio_run_task(task_func, param)
+		unpinCore0()
 	}()
 	for atomic.LoadUint32(&ready) == 0 {
 		runtime.Gosched()
@@ -1169,6 +1100,9 @@ func safeGosched() bool {
 // of any kind.  Generous: it should never be reached in normal operation, and
 // hitting it means genuine cross-goroutine contention that is not resolving.
 const mutexLockTimeoutUs = 250_000
+
+// stopTxQuiesceUs is the maximum time Stop waits for active TX to finish.
+const stopTxQuiesceUs = 250_000
 
 //export espradio_task_yield_go
 func espradio_task_yield_go() {
@@ -1409,7 +1343,7 @@ func espradio_event_group_wait_bits(ptr unsafe.Pointer, bitsToWaitFor uint32, cl
 	startUs := timeUsNow()
 	var timeoutUs uint64
 	if !forever {
-		timeoutUs = uint64(blockTimeTick) * 1000
+		timeoutUs = ticksToMicroseconds(blockTimeTick)
 	}
 
 	var snapshot uint32
@@ -1525,7 +1459,7 @@ func espradio_semphr_take(semphr unsafe.Pointer, block_time_tick uint32) int32 {
 	startUs := timeUsNow()
 	var timeoutUs uint64
 	if !forever {
-		timeoutUs = uint64(block_time_tick) * 1000
+		timeoutUs = ticksToMicroseconds(block_time_tick)
 	}
 
 	for {

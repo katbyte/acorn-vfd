@@ -115,12 +115,8 @@ func (rtx *ringTx) Write(b []byte) (n int, err error) {
 }
 
 // MakePacket reads from the unsent data ring buffer and generates a new packet segment.
-// It fails if the sent packet queue is full.
+// It fails if a new packet is needed and the sent packet queue is full.
 func (rtx *ringTx) MakePacket(b []byte, currentSeq Value) (int, error) {
-	free := rtx.slist.Free()
-	if free == 0 {
-		return 0, lneto.ErrBufferFull
-	}
 	endSeq, ok := rtx.sentEndSeq()
 	if ok && currentSeq.LessThan(endSeq) {
 		// maybe retransmit. Look for exact match.
@@ -134,6 +130,9 @@ func (rtx *ringTx) MakePacket(b []byte, currentSeq Value) (int, error) {
 		}
 		internal.LogAttrs(nil, slog.LevelError, "txqueue:seq<endseq", slog.Uint64("seq", uint64(currentSeq)), slog.Uint64("endseq", uint64(endSeq)))
 		return 0, lneto.ErrBug
+	}
+	if rtx.slist.Free() == 0 {
+		return 0, lneto.ErrBufferFull
 	}
 	// Reading unsent ring consumes unsent and converts it to "sent".
 	unsent, _ := rtx.unsentRing()
@@ -215,30 +214,18 @@ func (rtx *ringTx) ring(off, end int) internal.Ring {
 // Result of addEnd will never be 0 unless arguments are (0,0).
 func (rtx *ringTx) addEnd(a, b int) int { return addEnd(a, b, len(rtx.rawbuf)) }
 
-// RetransmitFromUNA rewinds the transmit queue so that all sent-but-unacked
-// data becomes unsent again. The next MakePacket call will re-send starting
-// from snd.UNA. This is the smoltcp-style pointer-rewind approach: no extra
-// mode flag, Send() has a single code path.
-//
-// Implements "send the segment at the front of the retransmission queue"
-// per RFC 9293 §3.10.8 (RETRANSMISSION TIMEOUT).
-func (rtx *ringTx) RetransmitFromUNA() {
-	oldest := rtx.slist.Oldest()
-	if oldest == nil {
-		return // Nothing in the retransmission queue.
-	}
-	unaSeq := oldest.seq
-	if rtx.sentend != 0 {
-		// Merge sent region [sentoff, sentend) back into unsent.
-		rtx.unsentoff = rtx.sentoff
-		if rtx.unsentend == 0 {
-			rtx.unsentend = rtx.sentend
+// retransmitBoundary returns the start sequence of the queued packet containing
+// start, since [ringTx.MakePacket] resends a packet only by its exact start.
+// ok is false when no queued packet contains start. The queue is not modified.
+// A resend smaller than the packet sends only its head; a later request for the
+// tail snaps back to the head again.
+func (rtx *ringTx) retransmitBoundary(start Value) (boundary Value, ok bool) {
+	for i := range rtx.slist.pkts {
+		if pkt := &rtx.slist.pkts[i]; start.InWindow(pkt.seq, pkt.size) {
+			return pkt.seq, true
 		}
-		rtx.sentoff = 0
-		rtx.sentend = 0
 	}
-	// Clear packet metadata; sequence tracking restarts from UNA.
-	rtx.slist.Reset(cap(rtx.slist.pkts), unaSeq)
+	return 0, false // Not in the retransmission queue.
 }
 
 func (rtx *ringTx) consolidateBufs() {

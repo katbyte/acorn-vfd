@@ -7,6 +7,7 @@ package cbgo
 import "C"
 
 import (
+	"errors"
 	"unsafe"
 )
 
@@ -91,7 +92,8 @@ func (pm PeripheralManager) RemoveAllServices() {
 }
 
 // StartAdvertising: https://developer.apple.com/documentation/corebluetooth/cbperipheralmanager/1393252-startadvertising
-func (pm PeripheralManager) StartAdvertising(ad AdvData) {
+func (pm PeripheralManager) StartAdvertising(ad AdvData) error {
+	err := C.struct_bt_error{}
 	cad := C.struct_adv_data{}
 
 	if len(ad.IBeaconData) > 0 {
@@ -108,6 +110,13 @@ func (pm PeripheralManager) StartAdvertising(ad AdvData) {
 	}
 
 	C.cb_pmgr_start_adv(pm.ptr, &cad)
+
+	BTPeripheralManagerDidStartAdvertising(pm.ptr, &err)
+	if err.code != 0 {
+		return errors.New("Didn't start advertising!")
+	}
+
+	return nil
 }
 
 // StopAdvertising: https://developer.apple.com/documentation/corebluetooth/cbperipheralmanager/1393275-stopadvertising
@@ -143,4 +152,14 @@ func (pm PeripheralManager) RespondToRequest(req ATTRequest, result ATTError) {
 // SetDesiredConnectionLatency: https://developer.apple.com/documentation/corebluetooth/cbperipheralmanager/1393277-setdesiredconnectionlatency
 func (pm PeripheralManager) SetDesiredConnectionLatency(latency PeripheralManagerConnectionLatency, central Central) {
 	C.cb_pmgr_set_conn_latency(pm.ptr, C.int(latency), central.ptr)
+}
+
+// PublishL2CAPChannel: https://developer.apple.com/documentation/corebluetooth/cbperipheralmanager/2880158-publishl2capchannel
+func (pm PeripheralManager) PublishL2CAPChannel(encryption bool) {
+	C.cb_pmgr_publish_l2cap_channel(pm.ptr, C.bool(encryption))
+}
+
+// UnpublishL2CAPChannel: https://developer.apple.com/documentation/corebluetooth/cbperipheralmanager/2880156-unpublishl2capchannel
+func (pm PeripheralManager) UnpublishL2CAPChannel(psm uint16) {
+	C.cb_pmgr_unpublish_l2cap_channel(pm.ptr, C.uint16_t(psm))
 }

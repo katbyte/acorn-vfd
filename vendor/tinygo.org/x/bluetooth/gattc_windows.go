@@ -25,6 +25,7 @@ var (
 	errNoWriteWithoutResponse    = errors.New("bluetooth: write without response not supported")
 	errWriteFailed               = errors.New("bluetooth: write failed")
 	errNoRead                    = errors.New("bluetooth: read not supported")
+	errReadFailed                = errors.New("bluetooth: read failed")
 	errNoNotify                  = errors.New("bluetooth: notify not supported")
 	errNoIndicate                = errors.New("bluetooth: indicate not supported")
 	errNoNotifyOrIndicate        = errors.New("bluetooth: notify or indicate not supported")
@@ -71,7 +72,7 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 	if err != nil {
 		return nil, err
 	} else if status != genericattributeprofile.GattCommunicationStatusSuccess {
-		return nil, fmt.Errorf("could not retrieve device services, operation failed with code %d", status)
+		return nil, fmt.Errorf("could not retrieve device services: %w", statusError(status, servicesResult))
 	}
 
 	// IVectorView<GattDeviceService>
@@ -123,14 +124,11 @@ func (d Device) DiscoverServices(filterUUIDs []UUID) ([]DeviceService, error) {
 			services = append(services, makeService(serviceUuid, srv, d))
 		}
 
-		go func() {
-			<-d.ctx.Done()
-			srv.Close()
-		}()
+		d.services.add(srv)
 	}
 
 	if slices.Contains(services, (DeviceService{})) {
-		return nil, errors.New("bluetooth: did not find all requested services")
+		return nil, ErrServiceNotFound
 	}
 
 	return services, nil
@@ -215,6 +213,13 @@ func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceChar
 	gattCharResult := (*genericattributeprofile.GattCharacteristicsResult)(res)
 	defer gattCharResult.Release()
 
+	status, err := gattCharResult.GetStatus()
+	if err != nil {
+		return nil, err
+	} else if status != genericattributeprofile.GattCommunicationStatusSuccess {
+		return nil, fmt.Errorf("could not retrieve service characteristics: %w", statusError(status, gattCharResult))
+	}
+
 	// IVectorView<GattCharacteristic>
 	charVector, err := gattCharResult.GetCharacteristics()
 	if err != nil {
@@ -278,7 +283,7 @@ func (s DeviceService) DiscoverCharacteristics(filterUUIDs []UUID) ([]DeviceChar
 	}
 
 	if slices.Contains(characteristics, (DeviceCharacteristic{})) {
-		return nil, errors.New("bluetooth: did not find all requested characteristic")
+		return nil, ErrCharacteristicNotFound
 	}
 
 	return characteristics, nil
@@ -421,9 +426,21 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 	result := (*genericattributeprofile.GattReadResult)(res)
 	defer result.Release()
 
+	// A failed read comes back as a non-success status with a nil value, not as an error.
+	// https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.genericattributeprofile.gattreadresult.status
+	status, err := result.GetStatus()
+	if err != nil {
+		return 0, err
+	} else if status != genericattributeprofile.GattCommunicationStatusSuccess {
+		return 0, fmt.Errorf("%w: %w", errReadFailed, statusError(status, result))
+	}
+
 	buffer, err := result.GetValue()
 	if err != nil {
 		return 0, err
+	}
+	if buffer == nil {
+		return 0, errReadFailed
 	}
 	defer buffer.Release()
 
@@ -447,8 +464,7 @@ func (c DeviceCharacteristic) Read(data []byte) (int, error) {
 		return 0, err
 	}
 
-	copy(data, readBuffer)
-	return len(readBuffer), nil
+	return copyValue(data, readBuffer)
 }
 
 // EnableNotifications enables notifications or indicate in the Client Characteristic
@@ -566,4 +582,40 @@ func (c DeviceCharacteristic) EnableNotificationsWithMode(mode NotificationMode,
 	}
 
 	return nil
+}
+
+// protocolErrorResult is a GATT result that has the ATT error code of a ProtocolError status.
+type protocolErrorResult interface {
+	GetProtocolError() (*foundation.IReference, error)
+}
+
+// statusError returns the error for a non-success status, with the ATT error code if there is one.
+func statusError(status genericattributeprofile.GattCommunicationStatus, res protocolErrorResult) error {
+	if status == genericattributeprofile.GattCommunicationStatusProtocolError {
+		if code, ok := protocolError(res); ok {
+			return AttributeProtocolError(code)
+		}
+	}
+	return fmt.Errorf("operation failed with code %d", status)
+}
+
+// protocolError reads the ATT error code. The accessor panics before Windows 10 1703.
+// https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.genericattributeprofile.gattreadresult.protocolerror
+func protocolError(res protocolErrorResult) (code uint8, ok bool) {
+	defer func() {
+		if recover() != nil {
+			code, ok = 0, false
+		}
+	}()
+	ref, err := res.GetProtocolError()
+	if err != nil || ref == nil {
+		return 0, false
+	}
+	defer ref.Release()
+	// IReference<UInt8> writes the byte into the low byte of the value.
+	v, err := ref.GetValue()
+	if err != nil {
+		return 0, false
+	}
+	return uint8(uintptr(v)), true
 }

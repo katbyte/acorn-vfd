@@ -1,6 +1,4 @@
-//go:build ninafw || hci || cyw43439 || espradio
-
-package bluetooth
+package hci
 
 import (
 	"encoding/binary"
@@ -22,7 +20,7 @@ type l2capConnectionParamReqPkt struct {
 	timeout     uint16
 }
 
-func (l *l2capConnectionParamReqPkt) Write(buf []byte) (int, error) {
+func (l *l2capConnectionParamReqPkt) unmarshal(buf []byte) (int, error) {
 	if len(buf) < 8 {
 		return 0, errInvalidPayloadLength
 	}
@@ -35,19 +33,6 @@ func (l *l2capConnectionParamReqPkt) Write(buf []byte) (int, error) {
 	return 8, nil
 }
 
-func (l *l2capConnectionParamReqPkt) Read(p []byte) (int, error) {
-	if len(p) < 8 {
-		return 0, errInvalidPayloadLength
-	}
-
-	binary.LittleEndian.PutUint16(p[0:], l.minInterval)
-	binary.LittleEndian.PutUint16(p[2:], l.maxInterval)
-	binary.LittleEndian.PutUint16(p[4:], l.latency)
-	binary.LittleEndian.PutUint16(p[6:], l.timeout)
-
-	return 8, nil
-}
-
 type l2capConnectionParamResponsePkt struct {
 	code       uint8
 	identifier uint8
@@ -55,7 +40,7 @@ type l2capConnectionParamResponsePkt struct {
 	value      uint16
 }
 
-func (l *l2capConnectionParamResponsePkt) Read(p []byte) (int, error) {
+func (l *l2capConnectionParamResponsePkt) marshal(p []byte) (int, error) {
 	p[0] = l.code
 	p[1] = l.identifier
 	binary.LittleEndian.PutUint16(p[2:], l.length)
@@ -65,10 +50,10 @@ func (l *l2capConnectionParamResponsePkt) Read(p []byte) (int, error) {
 }
 
 type l2cap struct {
-	hci *hci
+	hci *HCI
 }
 
-func newL2CAP(hci *hci) *l2cap {
+func newL2CAP(hci *HCI) *l2cap {
 	return &l2cap{
 		hci: hci,
 	}
@@ -100,15 +85,17 @@ func (l *l2cap) removeConnection(handle uint16) error {
 }
 
 func (l *l2cap) handleData(handle uint16, buf []byte) error {
-	code := buf[0]
-	identifier := buf[1]
-	//length := binary.LittleEndian.Uint16(buf[2:4])
-
 	if debug {
 		println("l2cap.handleData:", handle, "data:", hex.EncodeToString(buf))
 	}
 
-	// TODO: check length
+	// Every signalling packet carries a code, an identifier and a length.
+	if len(buf) < 4 {
+		return errInvalidPayloadLength
+	}
+
+	code := buf[0]
+	identifier := buf[1]
 
 	switch code {
 	case connectionParamUpdateRequest:
@@ -127,7 +114,9 @@ func (l *l2cap) handleParameterUpdateRequest(connectionHandle uint16, identifier
 	}
 
 	req := l2capConnectionParamReqPkt{}
-	req.Write(data)
+	if _, err := req.unmarshal(data); err != nil {
+		return err
+	}
 
 	// TODO: check against min/max
 
@@ -139,7 +128,7 @@ func (l *l2cap) handleParameterUpdateRequest(connectionHandle uint16, identifier
 	}
 
 	var b [6]byte
-	resp.Read(b[:])
+	resp.marshal(b[:])
 
 	if err := l.sendReq(connectionHandle, b[:]); err != nil {
 		return err
@@ -162,5 +151,5 @@ func (l *l2cap) sendReq(handle uint16, data []byte) error {
 		println("l2cap.sendReq:", handle, "data:", hex.EncodeToString(data))
 	}
 
-	return l.hci.sendAclPkt(handle, signalingCID, data)
+	return l.hci.SendACLPacket(handle, CIDSignaling, data)
 }
